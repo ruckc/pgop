@@ -57,7 +57,7 @@ jobs:
           - {target: postgres, image: pgop-postgres, pg_major: '18'}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v6.1.1
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4.1.0
@@ -99,7 +99,7 @@ jobs:
           - {target: postgres, image: pgop-postgres, pg_major: '18'}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v6.1.1
 
       - name: Compute tags
         id: meta
