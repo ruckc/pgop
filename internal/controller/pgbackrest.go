@@ -65,7 +65,7 @@ const (
 	// pgbackrestVersion is the pgBackRest version of the images pgop builds
 	// (images/pgbackrest/Dockerfile). The Jobs and the PostgreSQL pods must
 	// run the same version.
-	pgbackrestVersion = "2.59.3"
+	pgbackrestVersion = "2.60.1"
 
 	// DefaultPgbackrestImage runs the backup and restore Jobs unless
 	// spec.physical.image is set.
