@@ -317,7 +317,10 @@ jobs:
   build:
     name: Build
     needs: [prepare-release]
-    runs-on: enzarb
+    # Set the repository variable ENABLE_ARM64=true to also build linux/arm64.
+    # That needs QEMU (binfmt_misc), which the gVisor sandbox of the enzarb
+    # runner lacks, so arm64 builds run on GitHub-hosted runners.
+    runs-on: ${{ vars.ENABLE_ARM64 == 'true' && 'ubuntu-latest' || 'enzarb' }}
     permissions:
       packages: write
     steps:
@@ -325,6 +328,10 @@ jobs:
         uses: actions/checkout@v6.0.3
         with:
           ref: ${{ needs.prepare-release.outputs.branch }}
+
+      - name: Set up QEMU
+        if: vars.ENABLE_ARM64 == 'true'
+        uses: docker/setup-qemu-action@v4.1.0
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4.1.0
@@ -340,7 +347,7 @@ jobs:
         uses: docker/build-push-action@v7.2.0
         with:
           context: .
-          platforms: linux/amd64
+          platforms: ${{ vars.ENABLE_ARM64 == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
           push: true
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare-release.outputs.staging_tag }}
           cache-from: type=gha
