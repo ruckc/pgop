@@ -44,7 +44,7 @@ jobs:
   build:
     name: Build ${{ matrix.image }}${{ matrix.pg_major && format(' (PostgreSQL {0})', matrix.pg_major) || '' }}
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     permissions:
       contents: read
     strategy:
@@ -83,7 +83,7 @@ jobs:
   publish:
     name: Publish ${{ matrix.image }}${{ matrix.pg_major && format(' (PostgreSQL {0})', matrix.pg_major) || '' }}
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     permissions:
       contents: read
       packages: write

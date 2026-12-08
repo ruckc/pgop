@@ -29,7 +29,7 @@ env:
 jobs:
   lint:
     name: Lint
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
@@ -45,7 +45,7 @@ jobs:
 
   test:
     name: Unit Tests
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
@@ -70,12 +70,12 @@ jobs:
 
   test-integration:
     name: Integration Tests
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     services:
       postgres:
         # postgres:18
         # Not tracked by Dependabot: bump manually (docker buildx imagetools inspect postgres:18) and update the digest in the fixture step too.
-        image: postgres:18@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336
+        image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
         env:
           # POSTGRES_USER becomes a superuser, as the integration tests require.
           POSTGRES_USER: pgop_operator
@@ -115,7 +115,7 @@ jobs:
       # NOTE: the path is tied to the postgres major version (18) of the service.
       - name: Install extension fixtures into the postgres service
         run: |
-          CID=$(docker ps --filter "ancestor=postgres:18@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336" -q | head -1)
+          CID=$(docker ps --filter "ancestor=postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328" -q | head -1)
           if [ -z "$CID" ]; then
             CID=$(docker ps --filter "publish=5432" -q | head -1)
           fi
@@ -141,7 +141,7 @@ jobs:
 
   docker-build:
     name: Docker Build
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
@@ -158,7 +158,7 @@ jobs:
 
   test-e2e:
     name: E2E Tests
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
@@ -180,9 +180,10 @@ jobs:
 
       - name: Install kind
         run: |
-          curl -Lo ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
-          chmod +x ./kind
-          sudo mv ./kind /usr/local/bin/kind
+          mkdir -p "$HOME/.local/bin"
+          curl -Lo "$HOME/.local/bin/kind" https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
+          chmod +x "$HOME/.local/bin/kind"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Run E2E tests
         run: |
@@ -191,7 +192,7 @@ jobs:
 
   check-conflict-markers:
     name: Check conflict markers
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
@@ -205,7 +206,7 @@ jobs:
 
   lint-helm:
     name: Lint Helm Chart
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
@@ -226,7 +227,7 @@ jobs:
     if: |
       (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') &&
       !startsWith(github.event.head_commit.message, 'chore: release')
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     permissions:
       contents: write
     outputs:
@@ -314,7 +315,7 @@ jobs:
   build:
     name: Build
     needs: [prepare-release]
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     permissions:
       packages: write
     steps:
@@ -362,7 +363,7 @@ jobs:
   release:
     name: Release
     needs: [prepare-release, build]
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     concurrency:
       group: release
       cancel-in-progress: false
