@@ -160,7 +160,7 @@ jobs:
     name: E2E Tests
     # Kind needs cgroup namespaces, which the gVisor sandbox of the enzarb
     # runner does not provide, so e2e stays on GitHub-hosted runners until the
-    # enzarb VM runner class (Kata, `runs-on: [enzarb, vm]`) is available.
+    # enzarb VM runner class (Kata, `runs-on: enzarb-vm`) is available.
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -321,7 +321,7 @@ jobs:
     # Set the repository variable ENABLE_ARM64=true to also build linux/arm64.
     # That needs QEMU (binfmt_misc), which the gVisor sandbox of the enzarb
     # runner lacks, so arm64 builds run on GitHub-hosted runners until the
-    # enzarb VM runner class (Kata, `runs-on: [enzarb, vm]`) is available.
+    # enzarb VM runner class (Kata, `runs-on: enzarb-vm`) is available.
     runs-on: ${{ vars.ENABLE_ARM64 == 'true' && 'ubuntu-latest' || 'enzarb' }}
     permissions:
       packages: write
