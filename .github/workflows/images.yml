@@ -44,9 +44,7 @@ jobs:
   build:
     name: Build ${{ matrix.image }}${{ matrix.pg_major && format(' (PostgreSQL {0})', matrix.pg_major) || '' }}
     if: github.event_name == 'pull_request'
-    # QEMU (docker/setup-qemu-action) cannot register binfmt_misc under
-    # gVisor on the enzarb runner, so multi-arch builds stay on GitHub-hosted.
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     permissions:
       contents: read
     strategy:
@@ -61,9 +59,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6.0.3
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4.1.0
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4.1.0
 
@@ -74,7 +69,7 @@ jobs:
           target: ${{ matrix.target }}
           build-args: |
             ${{ matrix.pg_major && format('PG_MAJOR={0}', matrix.pg_major) || '' }}
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: false
           pull: true
           # The builder stage (the pgBackRest compile) is shared by all
@@ -85,9 +80,7 @@ jobs:
   publish:
     name: Publish ${{ matrix.image }}${{ matrix.pg_major && format(' (PostgreSQL {0})', matrix.pg_major) || '' }}
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    # QEMU (docker/setup-qemu-action) cannot register binfmt_misc under
-    # gVisor on the enzarb runner, so multi-arch builds stay on GitHub-hosted.
-    runs-on: ubuntu-latest
+    runs-on: enzarb
     permissions:
       contents: read
       packages: write
@@ -128,9 +121,6 @@ jobs:
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
           echo "Tags: ${TAGS}"
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4.1.0
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4.1.0
 
@@ -149,7 +139,7 @@ jobs:
           target: ${{ matrix.target }}
           build-args: |
             ${{ matrix.pg_major && format('PG_MAJOR={0}', matrix.pg_major) || '' }}
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: |

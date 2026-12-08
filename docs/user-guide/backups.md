@@ -308,7 +308,7 @@ version on both ends of its protocol:
 | `ghcr.io/ruckc/pgop-pgbackrest:2.59.3` | backup and restore Jobs (`spec.physical.image`) |
 | `ghcr.io/ruckc/pgop-postgres:<major>-2.59.3` (16, 17, 18) | Clusters with physical backups |
 
-They are published for `linux/amd64` and `linux/arm64` with provenance, an
+They are published for `linux/amd64` with provenance, an
 SBOM and a build attestation. The base images are pinned by digest
 (Dependabot bumps them, e.g. for a new PostgreSQL minor release) and the
 images are rebuilt weekly for package updates. Each publish also writes an
