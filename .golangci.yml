@@ -30,6 +30,10 @@ linters:
     modernize:
       disable:
         - omitzero
+        # New in golangci-lint v2.15 (Go 1.27 promoted fields in composite
+        # literals). `go fix -embedlit ./...` would rewrite ~40 files; adopt
+        # it in a separate change rather than with a dependency bump.
+        - embedlit
   exclusions:
     generated: lax
     rules:
