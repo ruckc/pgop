@@ -181,7 +181,7 @@ jobs:
       - name: Install kind
         run: |
           mkdir -p "$HOME/.local/bin"
-          curl -Lo "$HOME/.local/bin/kind" https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
+          curl -fsSLo "$HOME/.local/bin/kind" https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
           chmod +x "$HOME/.local/bin/kind"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
@@ -315,7 +315,9 @@ jobs:
   build:
     name: Build
     needs: [prepare-release]
-    runs-on: enzarb
+    # QEMU (docker/setup-qemu-action) cannot register binfmt_misc under
+    # gVisor on the enzarb runner, so the multi-arch build stays on GitHub-hosted.
+    runs-on: ubuntu-latest
     permissions:
       packages: write
     steps:

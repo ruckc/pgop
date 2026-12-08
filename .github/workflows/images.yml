@@ -44,7 +44,9 @@ jobs:
   build:
     name: Build ${{ matrix.image }}${{ matrix.pg_major && format(' (PostgreSQL {0})', matrix.pg_major) || '' }}
     if: github.event_name == 'pull_request'
-    runs-on: enzarb
+    # QEMU (docker/setup-qemu-action) cannot register binfmt_misc under
+    # gVisor on the enzarb runner, so multi-arch builds stay on GitHub-hosted.
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     strategy:
@@ -83,7 +85,9 @@ jobs:
   publish:
     name: Publish ${{ matrix.image }}${{ matrix.pg_major && format(' (PostgreSQL {0})', matrix.pg_major) || '' }}
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: enzarb
+    # QEMU (docker/setup-qemu-action) cannot register binfmt_misc under
+    # gVisor on the enzarb runner, so multi-arch builds stay on GitHub-hosted.
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
