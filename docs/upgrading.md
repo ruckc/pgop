@@ -13,6 +13,9 @@ installs the CRDs on first install but never upgrades them.
 
 ## Upgrading the operator
 
+The commands assume the default release name `pgop` in the namespace
+`pgop-system`. Adjust them if yours differ.
+
 1. **Read the notes below** for every release you cross. Back up each
    Cluster first.
 2. **Stop the operator** so that nothing reconciles while the CRDs and your
@@ -27,6 +30,7 @@ installs the CRDs on first install but never upgrades them.
    and drops the new fields:
 
     ```bash
+    rm -rf ./pgop-chart
     helm pull oci://ghcr.io/ruckc/charts/pgop --version <version> --untar -d ./pgop-chart
     kubectl apply --server-side --force-conflicts -f ./pgop-chart/pgop/crds/
     ```
@@ -39,21 +43,27 @@ installs the CRDs on first install but never upgrades them.
    that the old ClusterRole lacks, and crash-loop without them.
 
     ```bash
-    helm upgrade -i pgop ./pgop-chart/pgop --namespace pgop-system
+    helm upgrade -i pgop ./pgop-chart/pgop --namespace pgop-system --force-conflicts
     ```
 
-    The chart sets `replicas` back to 1.
+    Helm 4 applies server-side. `--force-conflicts` lets the chart take
+    `spec.replicas` back from `kubectl scale` (to `replicaCount`, default 1)
+    and override any field edited by hand. Helm 3 ignores this concern and
+    has no such flag; drop it there.
 
-### Moving a `kubectl apply` install to Helm
+### Moving a `helm template | kubectl apply` install to Helm
 
-If the operator was installed with `helm template … | kubectl apply` or
-`make deploy`, there is no Helm release. `helm upgrade -i` refuses to take
-over the existing objects until they are annotated for the release.
+If the operator was installed by piping `helm template` into `kubectl apply`,
+there is no Helm release. The objects carry the chart's names and its
+`app.kubernetes.io/managed-by: Helm` label, but `helm upgrade -i` refuses
+to take them over until they are also annotated for the release.
 
-With Helm 4, which uses server-side apply, the upgrade also needs
-`--force-conflicts`. The field manager `kubectl` still owns the labels, the
-ClusterRole rules and the Deployment image, so the apply fails on those
-conflicts without it. `--dry-run=server` does **not** catch these conflicts.
+With Helm 4 the upgrade then needs `--force-conflicts`, as in step 5. The
+kubectl field managers (`kubectl-client-side-apply`, or `kubectl` for
+`--server-side`) still own the labels, the ClusterRole rules and the
+Deployment image, so the apply fails on those conflicts without it. In
+practice `--dry-run=server` passed even though the real upgrade hit these
+conflicts, so don't rely on it here.
 
 ```bash
 for r in deployment/pgop serviceaccount/pgop role/pgop-leader-election rolebinding/pgop-leader-election; do
@@ -65,10 +75,39 @@ done
 helm upgrade -i pgop ./pgop-chart/pgop --namespace pgop-system --force-conflicts
 ```
 
-Use the release name `pgop` in `pgop-system`, so that the object names and
-the leader-election lease stay the same. A failed attempt changes nothing. It
-only leaves a `failed` release revision, which the next successful upgrade
-replaces.
+Use the same release name and namespace that `helm template` was given, so
+that the object names and the leader-election lease stay the same. A failed
+attempt changes nothing. It only leaves a `failed` release revision, which
+the next successful upgrade replaces.
+
+### Installs from `make deploy`
+
+Don't adopt these. kustomize gives the objects other names
+(`pgop-controller-manager`, `pgop-manager-role`, …) and labels them
+`managed-by: kustomize`. Annotating the chart's names would miss them, and
+`helm upgrade -i` would then start a second Deployment next to the first.
+
+Don't use `make undeploy` either: it renders `config/default`, which
+includes the CRDs and the `pgop-system` namespace. Deleting the CRDs deletes
+every Cluster, Role and Database.
+
+Instead, run steps 1–4 (in step 2 the Deployment is
+`pgop-controller-manager`). Then delete only the operator's own objects by name,
+then install the chart fresh with step 5:
+
+```bash
+kubectl -n pgop-system delete --ignore-not-found \
+  deployment/pgop-controller-manager serviceaccount/pgop-controller-manager \
+  service/pgop-controller-manager-metrics-service \
+  role/pgop-leader-election-role rolebinding/pgop-leader-election-rolebinding
+kubectl delete --ignore-not-found \
+  clusterrolebinding/pgop-manager-rolebinding clusterrolebinding/pgop-metrics-auth-rolebinding \
+  clusterrole/pgop-manager-role clusterrole/pgop-metrics-auth-role clusterrole/pgop-metrics-reader
+```
+
+The kustomize admin, editor and viewer ClusterRoles (`pgop-cluster-admin-role`
+and similar) grant access to pgop's resources to whoever you bound them to.
+Keep them if you use them, or delete them as well.
 
 ## Requirements
 
