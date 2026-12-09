@@ -19,6 +19,8 @@ helm upgrade -i pgop oci://ghcr.io/ruckc/charts/pgop \
 ```
 
 This installs the CRDs and deploys the operator into the `pgop-system` namespace.
+Running the same command again does **not** upgrade the CRDs. See
+[Upgrading the operator](../upgrading.md#upgrading-the-operator).
 
 ## Install from Source
 
