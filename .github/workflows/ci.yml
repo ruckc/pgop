@@ -44,6 +44,10 @@ jobs:
 
       - name: Run linter
         uses: golangci/golangci-lint-action@v9.2.1
+        with:
+          # Keep in step with GOLANGCI_LINT_VERSION in the Makefile, so CI
+          # and `make lint` agree; "latest" broke CI when v2.16.0 shipped.
+          version: v2.15.0
 
   test:
     name: Unit Tests
