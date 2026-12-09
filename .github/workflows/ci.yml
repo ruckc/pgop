@@ -30,6 +30,8 @@ jobs:
   lint:
     name: Lint
     runs-on: enzarb
+    # Caps a stalled run (e.g. a hung layer download on an enzarb runner).
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
@@ -46,6 +48,7 @@ jobs:
   test:
     name: Unit Tests
     runs-on: enzarb
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
@@ -71,6 +74,7 @@ jobs:
   test-integration:
     name: Integration Tests
     runs-on: enzarb
+    timeout-minutes: 30
     services:
       postgres:
         # postgres:18
@@ -141,7 +145,9 @@ jobs:
 
   docker-build:
     name: Docker Build
-    runs-on: enzarb
+    # GitHub-hosted: Docker image builds are unreliable on enzarb (see build).
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
@@ -162,6 +168,7 @@ jobs:
     # runner does not provide, so e2e stays on GitHub-hosted runners until the
     # enzarb VM runner class (Kata, `runs-on: enzarb-vm`) is available.
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
@@ -196,6 +203,7 @@ jobs:
   check-conflict-markers:
     name: Check conflict markers
     runs-on: enzarb
+    timeout-minutes: 5
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
@@ -210,6 +218,7 @@ jobs:
   lint-helm:
     name: Lint Helm Chart
     runs-on: enzarb
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
@@ -231,6 +240,7 @@ jobs:
       (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') &&
       !startsWith(github.event.head_commit.message, 'chore: release')
     runs-on: enzarb
+    timeout-minutes: 15
     permissions:
       contents: write
     outputs:
@@ -318,11 +328,13 @@ jobs:
   build:
     name: Build
     needs: [prepare-release]
+    # Docker image builds run on GitHub-hosted runners: on enzarb, base-image
+    # layer pulls have stalled for hours or failed (tls: bad record MAC), and
+    # arm64 needs QEMU (binfmt_misc), which its gVisor sandbox lacks. Revisit
+    # with the enzarb VM runner class (`runs-on: enzarb-vm`).
     # Set the repository variable ENABLE_ARM64=true to also build linux/arm64.
-    # That needs QEMU (binfmt_misc), which the gVisor sandbox of the enzarb
-    # runner lacks, so arm64 builds run on GitHub-hosted runners until the
-    # enzarb VM runner class (Kata, `runs-on: enzarb-vm`) is available.
-    runs-on: ${{ vars.ENABLE_ARM64 == 'true' && 'ubuntu-latest' || 'enzarb' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       packages: write
     steps:
@@ -372,6 +384,7 @@ jobs:
     name: Release
     needs: [prepare-release, build]
     runs-on: enzarb
+    timeout-minutes: 30
     concurrency:
       group: release
       cancel-in-progress: false
