@@ -48,8 +48,8 @@ The commands assume the default release name `pgop` in the namespace
 
     Helm 4 applies server-side. `--force-conflicts` lets the chart take
     `spec.replicas` back from `kubectl scale` (to `replicaCount`, default 1)
-    and override any field edited by hand. Helm 3 ignores this concern and
-    has no such flag; drop it there.
+    and override any field edited by hand. Helm 3 merges client-side and
+    has no such flag: leave it out there.
 
 ### Moving a `helm template | kubectl apply` install to Helm
 
@@ -92,8 +92,8 @@ includes the CRDs and the `pgop-system` namespace. Deleting the CRDs deletes
 every Cluster, Role and Database.
 
 Instead, run steps 1–4 (in step 2 the Deployment is
-`pgop-controller-manager`). Then delete only the operator's own objects by name,
-then install the chart fresh with step 5:
+`pgop-controller-manager`), delete only the operator's own objects by name,
+and install the chart fresh with step 5:
 
 ```bash
 kubectl -n pgop-system delete --ignore-not-found \
