@@ -44,7 +44,14 @@ jobs:
   build:
     name: Build ${{ matrix.image }}${{ matrix.pg_major && format(' (PostgreSQL {0})', matrix.pg_major) || '' }}
     if: github.event_name == 'pull_request'
+    # Docker image builds run on GitHub-hosted runners: on enzarb, base-image
+    # layer pulls have stalled for hours or failed (tls: bad record MAC), and
+    # arm64 needs QEMU (binfmt_misc), which its gVisor sandbox lacks. Revisit
+    # with the enzarb VM runner class (`runs-on: enzarb-vm`).
+    # Set the repository variable ENABLE_ARM64=true to also build linux/arm64.
     runs-on: ubuntu-latest
+    # Caps a stalled run (e.g. a hung layer download on an enzarb runner).
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:
@@ -60,6 +67,7 @@ jobs:
         uses: actions/checkout@v6.0.3
 
       - name: Set up QEMU
+        if: vars.ENABLE_ARM64 == 'true'
         uses: docker/setup-qemu-action@v4.1.0
 
       - name: Set up Docker Buildx
@@ -72,7 +80,7 @@ jobs:
           target: ${{ matrix.target }}
           build-args: |
             ${{ matrix.pg_major && format('PG_MAJOR={0}', matrix.pg_major) || '' }}
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ vars.ENABLE_ARM64 == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
           push: false
           pull: true
           # The builder stage (the pgBackRest compile) is shared by all
@@ -83,7 +91,13 @@ jobs:
   publish:
     name: Publish ${{ matrix.image }}${{ matrix.pg_major && format(' (PostgreSQL {0})', matrix.pg_major) || '' }}
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # Docker image builds run on GitHub-hosted runners: on enzarb, base-image
+    # layer pulls have stalled for hours or failed (tls: bad record MAC), and
+    # arm64 needs QEMU (binfmt_misc), which its gVisor sandbox lacks. Revisit
+    # with the enzarb VM runner class (`runs-on: enzarb-vm`).
+    # Set the repository variable ENABLE_ARM64=true to also build linux/arm64.
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
@@ -125,6 +139,7 @@ jobs:
           echo "Tags: ${TAGS}"
 
       - name: Set up QEMU
+        if: vars.ENABLE_ARM64 == 'true'
         uses: docker/setup-qemu-action@v4.1.0
 
       - name: Set up Docker Buildx
@@ -145,7 +160,7 @@ jobs:
           target: ${{ matrix.target }}
           build-args: |
             ${{ matrix.pg_major && format('PG_MAJOR={0}', matrix.pg_major) || '' }}
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ vars.ENABLE_ARM64 == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: |
