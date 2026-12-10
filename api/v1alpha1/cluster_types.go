@@ -50,6 +50,7 @@ type WALDropRecord struct {
 }
 
 // ClusterSpec defines the desired state of Cluster
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.podSecurity) || has(self.podSecurity) || (oldSelf.podSecurity.runAsUser == 999 && oldSelf.podSecurity.runAsGroup == 999)",message="podSecurity can only be removed while it is 999:999; set runAsUser and runAsGroup to 999 first"
 type ClusterSpec struct {
 	// image is the PostgreSQL container image to use.
 	// Must be compatible with the official PostgreSQL image environment variables.
@@ -99,6 +100,17 @@ type ClusterSpec struct {
 	// resources defines the compute resources for the PostgreSQL container
 	// +optional
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
+
+	// podSecurity sets the user and group the PostgreSQL processes run as.
+	// Unset, they run as 999:999, the postgres user of the official Debian
+	// image. Set 70:70 for the official Alpine image, or a high UID/GID for
+	// policies that require one. Changing it on an existing Cluster restarts
+	// the pods once and changes the ownership of the data volume (a root init
+	// container runs chown -R; the time grows with the number of files).
+	// Removing podSecurity is refused while it is not 999:999: set 999:999
+	// first, wait for the restart, then remove it.
+	// +optional
+	PodSecurity *PodSecuritySpec `json:"podSecurity,omitempty"`
 
 	// port is the port PostgreSQL listens on
 	// +kubebuilder:default=5432
@@ -415,6 +427,27 @@ var ReservedParameters = []string{
 	"ssl_min_protocol_version",
 	"unix_socket_directories",
 	"wal_level",
+}
+
+// PodSecuritySpec sets the identity of the PostgreSQL processes.
+type PodSecuritySpec struct {
+	// runAsUser is the UID of the PostgreSQL processes and the owner of the
+	// data directory. The image's entrypoint must work with it: the official
+	// images do with any UID (they wrap initdb with nss_wrapper when the UID
+	// has no passwd entry).
+	// +kubebuilder:default=999
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=2147483647
+	// +optional
+	RunAsUser int64 `json:"runAsUser,omitempty"`
+
+	// runAsGroup is the GID of the PostgreSQL processes, the group of the
+	// data directory and the pod fsGroup.
+	// +kubebuilder:default=999
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=2147483647
+	// +optional
+	RunAsGroup int64 `json:"runAsGroup,omitempty"`
 }
 
 // TLSProtocolVersion is a minimum TLS protocol version accepted by the server.

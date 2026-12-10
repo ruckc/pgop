@@ -93,6 +93,8 @@ const (
 	// with the sidecar through an emptyDir while backups are enabled.
 	postgresSocketDir       = "/var/run/postgresql"
 	postgresSocketVolume    = "pg-socket"
+	postgresTmpVolume       = "tmp"
+	postgresTmpDir          = "/tmp"
 	pgbackrestTLSVolumeName = "pgbackrest-tls"
 	pgbackrestTLSMountPath  = "/etc/pgop/pgbackrest-tls"
 	s3CAVolumeName          = "s3-ca"
@@ -208,6 +210,11 @@ func postgresImageForBackups(cluster *postgresv1alpha1.Cluster, backup *postgres
 	if !slices.Contains(supportedPgopPostgresMajors, major) {
 		return "", fmt.Errorf("%w: PostgreSQL %d: pgop builds Postgres+pgBackRest images for %v only; %s",
 			errUnsupportedBackupImage, major, supportedPgopPostgresMajors, hint)
+	}
+	if uid, gid := postgresIDs(cluster); uid != defaultPostgresID || gid != defaultPostgresID {
+		// pgop's image runs pgBackRest as its postgres user (999:999).
+		return "", fmt.Errorf("%w: pgop's Postgres+pgBackRest image runs as 999:999 and the Cluster's podSecurity is %d:%d; %s",
+			errUnsupportedBackupImage, uid, gid, hint)
 	}
 	return PgopPostgresImage(major), nil
 }
@@ -521,8 +528,10 @@ func applyPgbackrestTemplate(cluster *postgresv1alpha1.Cluster, backup *postgres
 	env = append(env, envVar("PGBACKREST_ARCHIVE_PUSH_QUEUE_MAX", strconv.FormatInt(archivePushQueueMax(backup, cluster), 10)))
 	container.Env = append(container.Env, env...)
 	caVolumes, caMounts := s3CAVolume(backup)
+	// The socket directory and /tmp are the postgres container's writable
+	// volumes (postgresWritableVolumes), shared with the sidecar.
 	socketMount := corev1.VolumeMount{Name: postgresSocketVolume, MountPath: postgresSocketDir}
-	container.VolumeMounts = append(container.VolumeMounts, socketMount)
+	tmpMount := corev1.VolumeMount{Name: postgresTmpVolume, MountPath: postgresTmpDir}
 	container.VolumeMounts = append(container.VolumeMounts, caMounts...)
 	args := container.Args
 	if len(args) == 0 {
@@ -551,13 +560,13 @@ func applyPgbackrestTemplate(cluster *postgresv1alpha1.Cluster, backup *postgres
 		VolumeMounts: append([]corev1.VolumeMount{
 			{Name: dataVolumeName, MountPath: layout.MountPath},
 			socketMount,
+			tmpMount,
 			{Name: pgbackrestTLSVolumeName, MountPath: pgbackrestTLSMountPath, ReadOnly: true},
 		}, caMounts...),
 		SecurityContext: container.SecurityContext,
 	}
 
 	volumes = append(volumes,
-		corev1.Volume{Name: postgresSocketVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		corev1.Volume{
 			Name: pgbackrestTLSVolumeName,
 			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
@@ -659,11 +668,11 @@ func pgbackrestJobVolumes(backup *postgresv1alpha1.Backup, cluster *postgresv1al
 // differential or incremental).
 var pgbackrestLabelPattern = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}F(_[0-9]{8}-[0-9]{6}[DI])?$`)
 
-// pgbackrestPodSecurityContext runs pgBackRest Jobs as the postgres user
-// (uid/gid 999), so a restore writes the data directory with the ownership
+// pgbackrestPodSecurityContext runs pgBackRest Jobs as the Cluster's postgres user
+// (spec.podSecurity, 999:999 by default), so a restore writes the data directory with the ownership
 // PostgreSQL expects and the TLS key is readable through the fsGroup.
-func pgbackrestPodSecurityContext() *corev1.PodSecurityContext {
-	sc := postgresPodSecurityContext()
+func pgbackrestPodSecurityContext(cluster *postgresv1alpha1.Cluster) *corev1.PodSecurityContext {
+	sc := postgresPodSecurityContext(cluster)
 	sc.RunAsNonRoot = func() *bool { b := true; return &b }()
 	return sc
 }

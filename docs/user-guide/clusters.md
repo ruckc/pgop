@@ -51,6 +51,8 @@ spec:
 | `storage.storageClassName` | string | - | Storage class name |
 | `storage.retainPolicy` | string | `Retain` | `Retain` keeps the PVC when the Cluster is deleted; `Delete` removes it. See [Storage retention](#storage-retention) |
 | `resources` | ResourceRequirements | - | CPU/memory requests/limits |
+| `podSecurity.runAsUser` | int | `999` | UID of the PostgreSQL processes and owner of the data volume. See [Pod security](#pod-security) |
+| `podSecurity.runAsGroup` | int | `999` | GID of the PostgreSQL processes, group of the data volume and pod `fsGroup`. See [Pod security](#pod-security) |
 | `tls` | object | - | Setting `tls` (even `tls: {}`) enables server TLS. See [TLS](#tls) |
 | `tls.secretName` | string | - | Your own Secret with `tls.crt`, `tls.key`, `ca.crt`. Mutually exclusive with `issuerRef` |
 | `tls.issuerRef.name` | string | - | cert-manager issuer; the operator creates the `Certificate`. Mutually exclusive with `secretName` |
@@ -305,6 +307,83 @@ on its objects (extensions already installed are not dropped).
     `bypassRLS` or `pg_*` memberships, and Databases using untrusted
     extensions, need the matching `rolePolicy` entries; see
     [Roles: upgrade](roles.md#upgrade-breaking-changes).
+
+## Pod Security
+
+PostgreSQL pods run with:
+
+- a non-root UID and GID (999:999 by default, the `postgres` user of the
+  official Debian image), also used as the pod `fsGroup`;
+- all capabilities dropped, no privilege escalation and the `RuntimeDefault`
+  seccomp profile;
+- a **read-only root filesystem**. The Unix socket directory
+  (`/var/run/postgresql`) and `/tmp` are `emptyDir` volumes, and the data
+  directory is on the data volume.
+
+The only container that runs as root is `volume-permissions`, an init
+container with all capabilities dropped except `CHOWN`, `FOWNER` and
+`DAC_OVERRIDE`. It runs on PostgreSQL 16 and 17, where the data volume is
+mounted directly at `PGDATA` and some provisioners (e.g. Kind's local-path)
+hand out a root-owned directory. It also runs while a [UID/GID change](#changing-the-uid-and-gid)
+rolls out. A namespace that enforces the `restricted`
+[Pod Security Standard](https://kubernetes.io/docs/concepts/security/pod-security-standards/)
+rejects it, so those Clusters need `baseline`. New PostgreSQL 18 Clusters
+never have it.
+
+### Choosing the UID and GID
+
+Set `spec.podSecurity` to run as another user, for example the official
+Alpine image's `postgres` user (70:70) or a high UID that a policy requires:
+
+```yaml
+apiVersion: pgop.ruck.io/v1alpha1
+kind: Cluster
+metadata:
+  name: app-db
+spec:
+  image: postgres:18-alpine
+  podSecurity:
+    runAsUser: 70
+    runAsGroup: 70
+```
+
+The official images work with any UID, also one without a `passwd` entry:
+their entrypoint wraps `initdb` with `nss_wrapper`.
+
+!!! warning "Alpine and other C libraries"
+    The Alpine image uses musl instead of glibc. musl sorts text in code point
+    order, whatever the locale, and reports no collation versions. Do **not**
+    switch an existing Cluster between Debian and Alpine images: the text
+    indexes would silently be in the wrong order, and `ORDER BY` results
+    change. Move the data with a logical [Backup](backups.md) and
+    [Restore](restores.md) into a new Cluster instead.
+
+Physical backups with pgop's Postgres+pgBackRest image need the default
+999:999. With another UID, use your own image that contains pgBackRest (see
+[Backups → Images](backups.md#images)).
+
+### Changing the UID and GID
+
+Changing `spec.podSecurity` on an existing Cluster changes the ownership of
+its data volume:
+
+1. The pods restart with the new identity and the `volume-permissions` init
+   container, which runs `chown -R` on the data volume before PostgreSQL
+   starts. The time this takes grows with the number of files.
+2. Once every pod has restarted, pgop records the new owner in the
+   StatefulSet annotation `pgop.ruck.io/data-owner`, and the pods restart a
+   second time without the init container (PostgreSQL 18; on 16 and 17 it
+   stays).
+
+Plan for two short restarts per pod. Removing `spec.podSecurity` is refused
+while it is not 999:999: set 999:999 first, wait for the change to roll out,
+then remove it.
+
+A Cluster with a non-default `podSecurity` created on a pre-existing data
+volume (see [Starting on a pre-existing volume](#starting-on-a-pre-existing-volume))
+gets the init container on its first start, since the volume may be owned by
+another UID. It is dropped the same way afterwards.
+
 
 ## Storage Retention
 

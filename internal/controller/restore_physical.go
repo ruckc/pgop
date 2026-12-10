@@ -727,7 +727,7 @@ rm -f "$PGBACKREST_PG1_PATH/` + walDropMarkerFile + `"
 	caVolumes, caMounts := s3CAVolume(t.backup)
 
 	job := r.newRestoreJob(restore, string(postgresv1alpha1.BackupTypePhysical))
-	job.Spec.Template.Spec.SecurityContext = pgbackrestPodSecurityContext()
+	job.Spec.Template.Spec.SecurityContext = pgbackrestPodSecurityContext(t.cluster)
 	// Never: the pod (and log) of a failed attempt is kept for inspection.
 	job.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
 	job.Spec.Template.Spec.Containers = []corev1.Container{{
