@@ -2,8 +2,8 @@ apiVersion: v2
 name: pgop
 description: A Kubernetes operator for managing PostgreSQL databases
 type: application
-version: 1.0.7
-appVersion: "v1.0.7"
+version: 1.0.8
+appVersion: "v1.0.8"
 keywords:
   - postgresql
   - operator
