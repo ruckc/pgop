@@ -7,9 +7,107 @@ by the release that introduced it, and what to do about it. The user-guide
 pages have the details; the per-release notes are on the
 [GitHub releases](https://github.com/ruckc/pgop/releases) page.
 
-Upgrading across several releases applies all the notes in between. The Helm
-chart ships the CRDs: upgrade the chart (or apply `config/crd/bases`) before
-or together with the operator image, so the API server knows the new fields.
+Upgrading across several releases applies all the notes in between. See
+[Upgrading the operator](#upgrading-the-operator) for how to do it. Helm
+installs the CRDs on first install but never upgrades them.
+
+## Upgrading the operator
+
+The commands assume the default release name `pgop` in the namespace
+`pgop-system`. Adjust them if yours differ.
+
+1. **Read the notes below** for every release you cross. Back up each
+   Cluster first.
+2. **Stop the operator** so that nothing reconciles while the CRDs and your
+   manifests change. The databases keep running:
+
+    ```bash
+    kubectl -n pgop-system scale deploy/pgop --replicas=0
+    ```
+
+3. **Apply the new CRDs yourself.** `helm upgrade` never touches the chart's
+   `crds/` directory. Without this step the API server keeps the old schema
+   and drops the new fields:
+
+    ```bash
+    rm -rf ./pgop-chart
+    helm pull oci://ghcr.io/ruckc/charts/pgop --version <version> --untar -d ./pgop-chart
+    kubectl apply --server-side --force-conflicts -f ./pgop-chart/pgop/crds/
+    ```
+
+4. **Make the manifest changes the notes call for** (for example a
+   Cluster's `rolePolicy`). Do this now, while the new fields exist and
+   before the new operator acts on the old values.
+5. **Upgrade the chart.** The chart changes the image and the RBAC together.
+   Never bump only the Deployment image: newer operators need permissions
+   that the old ClusterRole lacks, and crash-loop without them.
+
+    ```bash
+    helm upgrade -i pgop ./pgop-chart/pgop --namespace pgop-system --force-conflicts
+    ```
+
+    Helm 4 applies server-side. `--force-conflicts` lets the chart take
+    `spec.replicas` back from `kubectl scale` (to `replicaCount`, default 1)
+    and override any field edited by hand. Helm 3 merges client-side and
+    has no such flag: leave it out there.
+
+### Moving a `helm template | kubectl apply` install to Helm
+
+If the operator was installed by piping `helm template` into `kubectl apply`,
+there is no Helm release. The objects carry the chart's names and its
+`app.kubernetes.io/managed-by: Helm` label, but `helm upgrade -i` refuses
+to take them over until they are also annotated for the release.
+
+With Helm 4 the upgrade then needs `--force-conflicts`, as in step 5. The
+kubectl field managers (`kubectl-client-side-apply`, or `kubectl` for
+`--server-side`) still own the labels, the ClusterRole rules and the
+Deployment image, so the apply fails on those conflicts without it. In
+practice `--dry-run=server` passed even though the real upgrade hit these
+conflicts, so don't rely on it here.
+
+```bash
+for r in deployment/pgop serviceaccount/pgop role/pgop-leader-election rolebinding/pgop-leader-election; do
+  kubectl -n pgop-system annotate $r meta.helm.sh/release-name=pgop meta.helm.sh/release-namespace=pgop-system --overwrite
+done
+for r in clusterrole/pgop-manager clusterrolebinding/pgop-manager; do
+  kubectl annotate $r meta.helm.sh/release-name=pgop meta.helm.sh/release-namespace=pgop-system --overwrite
+done
+helm upgrade -i pgop ./pgop-chart/pgop --namespace pgop-system --force-conflicts
+```
+
+Use the same release name and namespace that `helm template` was given, so
+that the object names and the leader-election lease stay the same. A failed
+attempt changes nothing. It only leaves a `failed` release revision, which
+the next successful upgrade replaces.
+
+### Installs from `make deploy`
+
+Don't adopt these. kustomize gives the objects other names
+(`pgop-controller-manager`, `pgop-manager-role`, …) and labels them
+`managed-by: kustomize`. Annotating the chart's names would miss them, and
+`helm upgrade -i` would then start a second Deployment next to the first.
+
+Don't use `make undeploy` either: it renders `config/default`, which
+includes the CRDs and the `pgop-system` namespace. Deleting the CRDs deletes
+every Cluster, Role and Database.
+
+Instead, run steps 1–4 (in step 2 the Deployment is
+`pgop-controller-manager`), delete only the operator's own objects by name,
+and install the chart fresh with step 5:
+
+```bash
+kubectl -n pgop-system delete --ignore-not-found \
+  deployment/pgop-controller-manager serviceaccount/pgop-controller-manager \
+  service/pgop-controller-manager-metrics-service \
+  role/pgop-leader-election-role rolebinding/pgop-leader-election-rolebinding
+kubectl delete --ignore-not-found \
+  clusterrolebinding/pgop-manager-rolebinding clusterrolebinding/pgop-metrics-auth-rolebinding \
+  clusterrole/pgop-manager-role clusterrole/pgop-metrics-auth-role clusterrole/pgop-metrics-reader
+```
+
+The kustomize admin, editor and viewer ClusterRoles (`pgop-cluster-admin-role`
+and similar) grant access to pgop's resources to whoever you bound them to.
+Keep them if you use them, or delete them as well.
 
 ## Requirements
 
@@ -27,7 +125,7 @@ or together with the operator image, so the API server knows the new fields.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
-## Unreleased: schema owners follow the grantee policy
+## v1.0.0: schema owners follow the grantee policy
 
 - **`schemas[].owner` is checked like a grantee.** It must be a role managed
   by a Role of the Cluster or listed in the Cluster's
@@ -41,9 +139,6 @@ or together with the operator image, so the API server knows the new fields.
   or manage it with a Role.
 
 ## v0.19.2: recovery-aware password-sync hook
-
-(The version is the expected next patch release; see the GitHub release
-notes for the release that contains [#45](https://github.com/ruckc/pgop/issues/45).)
 
 - **Every Cluster's pod restarts once on this upgrade.** The password-sync
   postStart hook changed for all Clusters: it now skips an instance in
