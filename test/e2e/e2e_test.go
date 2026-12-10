@@ -705,6 +705,7 @@ spec:
 	RegisterTLSTests()
 	RegisterManagedTLSTests()
 	RegisterParametersTests()
+	RegisterLocaleTests()
 	RegisterReplicationTests()
 	RegisterPhysicalBackupTests()
 	RegisterVolumePermissionsTests()

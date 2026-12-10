@@ -1,0 +1,119 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+
+	postgresv1alpha1 "github.com/ruckc/pgop/api/v1alpha1"
+)
+
+// envPostgresInitdbArgs is the official image's variable for extra initdb
+// arguments. docker-entrypoint.sh splices it into an eval'd command line, so
+// every value placed in it must be free of shell syntax (see
+// initdbValuePattern).
+const envPostgresInitdbArgs = "POSTGRES_INITDB_ARGS"
+
+// Minimum PostgreSQL major versions for the initdb locale options.
+const (
+	minMajorLocaleProvider = 15 // --locale-provider, --icu-locale
+	minMajorBuiltin        = 17 // --locale-provider=builtin, --builtin-locale
+	minMajorUnicodeFast    = 18 // builtin locale PG_UNICODE_FAST
+)
+
+// builtinLocaleUnicodeFast is the builtin locale added in PostgreSQL 18.
+const builtinLocaleUnicodeFast = "PG_UNICODE_FAST"
+
+// initdbValuePattern is the character set the CRD allows for initdb locale
+// and encoding values. It is checked again here, because the values reach an
+// eval in the image's entrypoint and a Cluster can predate the CRD rule.
+var initdbValuePattern = regexp.MustCompile(`^[A-Za-z0-9_.@=-]+$`)
+
+// initdbArgs returns the initdb arguments for spec.initdb, or "" when it is
+// unset. major is the Cluster's PostgreSQL major version.
+func initdbArgs(spec *postgresv1alpha1.InitdbSpec, major int) (string, error) {
+	if spec == nil {
+		return "", nil
+	}
+	for field, v := range map[string]string{"locale": spec.Locale, "encoding": spec.Encoding} {
+		if v != "" && !initdbValuePattern.MatchString(v) {
+			return "", fmt.Errorf("spec.initdb.%s %q contains characters other than letters, digits and _.@=-", field, v)
+		}
+	}
+	if major < minMajorLocaleProvider {
+		return "", fmt.Errorf("spec.initdb requires PostgreSQL %d or later; the Cluster runs PostgreSQL %d",
+			minMajorLocaleProvider, major)
+	}
+
+	args := []string{"--locale-provider=" + string(spec.LocaleProvider)}
+	switch spec.LocaleProvider {
+	case postgresv1alpha1.LocaleProviderLibc:
+		if spec.Locale != "" {
+			args = append(args, "--locale="+spec.Locale)
+		}
+	case postgresv1alpha1.LocaleProviderICU:
+		if spec.Locale == "" {
+			return "", fmt.Errorf("spec.initdb.locale is required for the icu provider")
+		}
+		args = append(args, "--icu-locale="+spec.Locale)
+	case postgresv1alpha1.LocaleProviderBuiltin:
+		if major < minMajorBuiltin {
+			return "", fmt.Errorf("the builtin locale provider requires PostgreSQL %d or later; the Cluster runs PostgreSQL %d",
+				minMajorBuiltin, major)
+		}
+		switch spec.Locale {
+		case "C", "C.UTF-8":
+		case builtinLocaleUnicodeFast:
+			if major < minMajorUnicodeFast {
+				return "", fmt.Errorf("the builtin locale %s requires PostgreSQL %d or later; the Cluster runs PostgreSQL %d",
+					builtinLocaleUnicodeFast, minMajorUnicodeFast, major)
+			}
+		default:
+			return "", fmt.Errorf("the builtin provider supports the locales C, C.UTF-8 and %s, not %q",
+				builtinLocaleUnicodeFast, spec.Locale)
+		}
+		args = append(args, "--builtin-locale="+spec.Locale)
+	default:
+		return "", fmt.Errorf("unknown spec.initdb.localeProvider %q", spec.LocaleProvider)
+	}
+	if spec.Encoding != "" {
+		args = append(args, "--encoding="+spec.Encoding)
+	}
+	return strings.Join(args, " "), nil
+}
+
+// initdbEnv returns the POSTGRES_INITDB_ARGS variable for the Cluster, or nil
+// when spec.initdb is unset, so Clusters without it keep an unchanged pod
+// template.
+func initdbEnv(cluster *postgresv1alpha1.Cluster) ([]corev1.EnvVar, error) {
+	if cluster.Spec.Initdb == nil {
+		return nil, nil
+	}
+	major, err := resolvePostgresMajor(cluster)
+	if err != nil {
+		return nil, err
+	}
+	args, err := initdbArgs(cluster.Spec.Initdb, major)
+	if err != nil {
+		return nil, err
+	}
+	return []corev1.EnvVar{{Name: envPostgresInitdbArgs, Value: args}}, nil
+}

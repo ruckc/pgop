@@ -950,6 +950,14 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 
 	container := buildPostgresContainer(secret, image, port, cluster.Spec.Resources, layout)
 
+	// spec.initdb: locale provider, locale and encoding for initdb. Only
+	// added when set, so other Clusters keep an unchanged pod template.
+	initdb, err := initdbEnv(cluster)
+	if err != nil {
+		return err
+	}
+	container.Env = append(container.Env, initdb...)
+
 	// TLS (spec.tls) and the generated configuration file (spec.parameters):
 	// extra volumes, mounts and server args. All empty when neither is used,
 	// so StatefulSets of such Clusters are unchanged.
