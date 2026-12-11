@@ -70,7 +70,7 @@ spec:
 | `rolePolicy.allowedSettingPrefixes` | []string | `[]` | Custom parameter namespaces (`myapp` for `myapp.*`) Database and Role settings may set as placeholders. See [Role policy](#role-policy) |
 | `initdb.localeProvider` | string | - | `libc`, `icu` (PG 15+) or `builtin` (PG 17+) for template1 and new databases. Creation only, immutable. See [Locale and collation](#locale-and-collation) |
 | `initdb.locale` | string | image `LANG` | Provider locale: builtin `C`, `C.UTF-8` or `PG_UNICODE_FAST` (PG 18+); an ICU locale; or a libc locale. Required for `icu` and `builtin` |
-| `initdb.encoding` | string | image locale's (`UTF8`) | Server encoding of template1 |
+| `initdb.encoding` | string | `UTF8` for builtin, else the image locale's (`UTF8`) | Server encoding of template1 |
 
 ## Status
 
@@ -565,7 +565,7 @@ spec:
 | `icu` (PG 15+) | ICU locale, e.g. `en-US`, `und-u-ks-level2` | Language-aware ordering, independent of the C library. Its order still changes with ICU major versions, which PostgreSQL detects (collation version warnings) |
 | `libc` | C library locale, e.g. `en_US.UTF-8` (default: the image's `LANG`) | The default behaviour, with the risks above |
 
-`initdb.encoding` sets the server encoding (default: that of the image's
+`initdb.encoding` sets the server encoding (default: `UTF8` for `builtin`, otherwise that of the image's
 locale, `UTF8`).
 
 The setting is passed to the image as `POSTGRES_INITDB_ARGS`, and it only
@@ -589,7 +589,9 @@ takes effect when the data directory is first created:
   digits and `_.@=-`.
 - **The builtin provider also sets the C library locale.** With `builtin`,
   pgop also passes `--locale=C` (for `C`) or `--locale=C.UTF-8`, so
-  `LC_COLLATE` and `LC_CTYPE` don't come from the image's `LANG`.
+  `LC_COLLATE` and `LC_CTYPE` don't come from the image's `LANG`, and
+  `encoding` defaults to `UTF8` (rather than `SQL_ASCII` for `C`). On musl
+  (alpine) images `LC_COLLATE` reads `C`.
   PostgreSQL still uses `LC_CTYPE` in a few places, such as the full-text
   search parser.
 - **Mistakes need a new Cluster.** The libc and ICU locales aren't checked
@@ -597,8 +599,10 @@ takes effect when the data directory is first created:
   example `libc` with `de_DE.UTF-8` on an image that only has `en_US`, or a
   locale and encoding that don't match), the pod crash-loops, and the error
   is only in its logs. Because `spec.initdb` is immutable, delete the
-  Cluster and create it again with corrected settings. initdb leaves no
-  data behind when it fails, so the same name and PVC can be reused.
+  Cluster and create it again with corrected settings. initdb removes what it
+  created when it rejects its arguments, so the same name and PVC can be
+  reused. If initdb was killed partway (for example out of memory), delete
+  the PVC as well.
 - **Not reported in status.** pgop doesn't read back the provider the data
   actually has. On a reused volume or after a physical restore, check with
   `SELECT datlocprovider, datlocale, datctype FROM pg_database`.

@@ -206,7 +206,7 @@ const (
 //
 // +kubebuilder:validation:XValidation:rule="self.localeProvider == 'libc' || has(self.locale)",message="locale is required for the icu and builtin providers"
 // +kubebuilder:validation:XValidation:rule="self.localeProvider != 'builtin' || !has(self.locale) || self.locale in ['C', 'C.UTF-8', 'PG_UNICODE_FAST']",message="the builtin provider supports the locales C, C.UTF-8 and PG_UNICODE_FAST (PostgreSQL 18+)"
-// +kubebuilder:validation:XValidation:rule="!(self.localeProvider == 'builtin' && has(self.locale) && self.locale != 'C' && has(self.encoding)) || self.encoding.upperAscii() in ['UTF8', 'UTF-8']",message="the builtin locales C.UTF-8 and PG_UNICODE_FAST require the UTF8 encoding"
+// +kubebuilder:validation:XValidation:rule="!(self.localeProvider == 'builtin' && has(self.locale) && self.locale != 'C' && has(self.encoding)) || self.encoding.upperAscii() in ['UTF8', 'UTF-8', 'UTF_8', 'UNICODE']",message="the builtin locales C.UTF-8 and PG_UNICODE_FAST require the UTF8 encoding"
 type InitdbSpec struct {
 	// localeProvider is the locale provider of template1 and of the
 	// databases created from it: libc (the C library), icu (PostgreSQL 15+)
@@ -228,8 +228,8 @@ type InitdbSpec struct {
 	Locale string `json:"locale,omitempty"`
 
 	// encoding is the server encoding of template1, for example UTF8. It
-	// defaults to the encoding of the image's locale (UTF8 in the official
-	// images).
+	// defaults to UTF8 for the builtin provider, and otherwise to the
+	// encoding of the image's locale (UTF8 in the official images).
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=32

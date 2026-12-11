@@ -44,7 +44,11 @@ var _ = Describe("initdbArgs", func() {
 		},
 		Entry("unset", nil, 18, ""),
 		Entry("builtin C.UTF-8", spec(postgresv1alpha1.LocaleProviderBuiltin, "C.UTF-8", ""), 17,
-			"--locale-provider=builtin --locale=C.UTF-8 --builtin-locale=C.UTF-8"),
+			"--locale-provider=builtin --locale=C.UTF-8 --builtin-locale=C.UTF-8 --encoding=UTF8"),
+		Entry("builtin C defaults to UTF8", spec(postgresv1alpha1.LocaleProviderBuiltin, "C", ""), 18,
+			"--locale-provider=builtin --locale=C --builtin-locale=C --encoding=UTF8"),
+		Entry("builtin C.UTF-8 with UNICODE", spec(postgresv1alpha1.LocaleProviderBuiltin, "C.UTF-8", "UNICODE"), 18,
+			"--locale-provider=builtin --locale=C.UTF-8 --builtin-locale=C.UTF-8 --encoding=UNICODE"),
 		Entry("builtin C with encoding", spec(postgresv1alpha1.LocaleProviderBuiltin, "C", "SQL_ASCII"), 18,
 			"--locale-provider=builtin --locale=C --builtin-locale=C --encoding=SQL_ASCII"),
 		Entry("builtin C.UTF-8 with UTF-8 spelled with a dash", spec(postgresv1alpha1.LocaleProviderBuiltin, "C.UTF-8", "utf-8"), 18,
@@ -182,7 +186,7 @@ var _ = Describe("Cluster initdb", func() {
 			Expect(reconcileCluster(c)).To(Succeed())
 			v, ok := initdbVar(postgresEnv(c))
 			Expect(ok).To(BeTrue())
-			Expect(v).To(Equal("--locale-provider=builtin --locale=C.UTF-8 --builtin-locale=C.UTF-8"))
+			Expect(v).To(Equal("--locale-provider=builtin --locale=C.UTF-8 --builtin-locale=C.UTF-8 --encoding=UTF8"))
 		})
 
 		It("leaves the pod template of Clusters without spec.initdb unchanged", func() {

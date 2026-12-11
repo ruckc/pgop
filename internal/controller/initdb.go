@@ -111,16 +111,21 @@ func initdbArgs(spec *postgresv1alpha1.InitdbSpec, major int) (string, error) {
 	default:
 		return "", fmt.Errorf("unknown spec.initdb.localeProvider %q", spec.LocaleProvider)
 	}
-	if spec.Encoding != "" {
+	switch {
+	case spec.Encoding != "":
 		args = append(args, "--encoding="+spec.Encoding)
+	case spec.LocaleProvider == postgresv1alpha1.LocaleProviderBuiltin:
+		// --locale=C would otherwise make initdb choose SQL_ASCII.
+		args = append(args, "--encoding=UTF8")
 	}
 	return strings.Join(args, " "), nil
 }
 
 // isUTF8 reports whether encoding names UTF8, which initdb also accepts as
-// UTF-8 or utf_8.
+// UTF-8, utf_8 or UNICODE.
 func isUTF8(encoding string) bool {
-	return strings.NewReplacer("-", "", "_", "").Replace(strings.ToUpper(encoding)) == "UTF8"
+	e := strings.NewReplacer("-", "", "_", "").Replace(strings.ToUpper(encoding))
+	return e == "UTF8" || e == "UNICODE"
 }
 
 // initdbEnv returns the POSTGRES_INITDB_ARGS variable for the Cluster, or nil
