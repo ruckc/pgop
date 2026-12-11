@@ -90,8 +90,8 @@ spec:
                   encoding:
                     description: |-
                       encoding is the server encoding of template1, for example UTF8. It
-                      defaults to the encoding of the image's locale (UTF8 in the official
-                      images).
+                      defaults to UTF8 for the builtin provider, and otherwise to the
+                      encoding of the image's locale (UTF8 in the official images).
                     maxLength: 32
                     minLength: 1
                     pattern: ^[A-Za-z0-9_-]+$
@@ -135,7 +135,7 @@ spec:
                     the UTF8 encoding
                   rule: '!(self.localeProvider == ''builtin'' && has(self.locale)
                     && self.locale != ''C'' && has(self.encoding)) || self.encoding.upperAscii()
-                    in [''UTF8'', ''UTF-8'']'
+                    in [''UTF8'', ''UTF-8'', ''UTF_8'', ''UNICODE'']'
               parameters:
                 additionalProperties:
                   type: string
