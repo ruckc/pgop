@@ -50,6 +50,7 @@ type WALDropRecord struct {
 }
 
 // ClusterSpec defines the desired state of Cluster
+// +kubebuilder:validation:XValidation:rule="has(self.initdb) == has(oldSelf.initdb)",message="initdb can only be set when the Cluster is created"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.podSecurity) || has(self.podSecurity) || (oldSelf.podSecurity.runAsUser == 999 && oldSelf.podSecurity.runAsGroup == 999)",message="podSecurity can only be removed while it is 999:999; set runAsUser and runAsGroup to 999 first"
 type ClusterSpec struct {
 	// image is the PostgreSQL container image to use.
@@ -165,6 +166,75 @@ type ClusterSpec struct {
 	// Roles or Databases.
 	// +optional
 	RolePolicy *RolePolicySpec `json:"rolePolicy,omitempty"`
+
+	// initdb sets how the data directory is initialized: the locale provider
+	// (libc, icu or builtin), the locale and the encoding of template1, and
+	// so of every database the operator creates later. It only takes effect
+	// when the data directory is first created. A Cluster that starts from
+	// an existing volume, or whose data comes from a physical Restore, keeps
+	// the provider its data was initialized with.
+	//
+	// Without it (the default), initdb uses the image's environment
+	// (LANG=en_US.utf8 in the official images), so collation comes from the
+	// operating system's C library. Its sort order can change with the
+	// image's C library (glibc or musl) or its version, which silently
+	// invalidates indexes on text columns. The builtin provider
+	// (PostgreSQL 17+) keeps collation inside PostgreSQL and is recommended
+	// for new Clusters.
+	//
+	// It can only be set when the Cluster is created and cannot be changed,
+	// added or removed afterwards.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="initdb is immutable"
+	Initdb *InitdbSpec `json:"initdb,omitempty"`
+}
+
+// LocaleProvider is a PostgreSQL locale provider.
+// +kubebuilder:validation:Enum=libc;icu;builtin
+type LocaleProvider string
+
+const (
+	// LocaleProviderLibc uses the operating system's C library.
+	LocaleProviderLibc LocaleProvider = "libc"
+	// LocaleProviderICU uses the ICU library (PostgreSQL 15+).
+	LocaleProviderICU LocaleProvider = "icu"
+	// LocaleProviderBuiltin uses PostgreSQL's own provider (PostgreSQL 17+).
+	LocaleProviderBuiltin LocaleProvider = "builtin"
+)
+
+// InitdbSpec configures initdb for a new Cluster.
+//
+// +kubebuilder:validation:XValidation:rule="self.localeProvider == 'libc' || has(self.locale)",message="locale is required for the icu and builtin providers"
+// +kubebuilder:validation:XValidation:rule="self.localeProvider != 'builtin' || !has(self.locale) || self.locale in ['C', 'C.UTF-8', 'PG_UNICODE_FAST']",message="the builtin provider supports the locales C, C.UTF-8 and PG_UNICODE_FAST (PostgreSQL 18+)"
+// +kubebuilder:validation:XValidation:rule="!(self.localeProvider == 'builtin' && has(self.locale) && self.locale != 'C' && has(self.encoding)) || self.encoding.upperAscii() in ['UTF8', 'UTF-8']",message="the builtin locales C.UTF-8 and PG_UNICODE_FAST require the UTF8 encoding"
+type InitdbSpec struct {
+	// localeProvider is the locale provider of template1 and of the
+	// databases created from it: libc (the C library), icu (PostgreSQL 15+)
+	// or builtin (PostgreSQL 17+). builtin with C.UTF-8 sorts by code point,
+	// whatever C library the image has.
+	// +required
+	LocaleProvider LocaleProvider `json:"localeProvider"`
+
+	// locale is the provider's locale:
+	//   - builtin: C, C.UTF-8, or PG_UNICODE_FAST (PostgreSQL 18+);
+	//   - icu: an ICU locale such as "en-US" or "und-u-ks-level2";
+	//   - libc: a C library locale such as "en_US.UTF-8", which also sets
+	//     the other locale categories.
+	// Required for icu and builtin. For libc it defaults to the image's LANG.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9_.@=-]+$`
+	Locale string `json:"locale,omitempty"`
+
+	// encoding is the server encoding of template1, for example UTF8. It
+	// defaults to the encoding of the image's locale (UTF8 in the official
+	// images).
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9_-]+$`
+	Encoding string `json:"encoding,omitempty"`
 }
 
 // RoleAttribute is a privileged role attribute that a Cluster can allow

@@ -68,6 +68,9 @@ spec:
 | `rolePolicy.adoptableDatabases` | []string | `[]` | Existing databases a Database may take over. See [Role policy](#role-policy) |
 | `rolePolicy.allowedExtensions` | []string | `[]` | Untrusted extensions Databases may install (trusted ones are always allowed). See [Role policy](#role-policy) |
 | `rolePolicy.allowedSettingPrefixes` | []string | `[]` | Custom parameter namespaces (`myapp` for `myapp.*`) Database and Role settings may set as placeholders. See [Role policy](#role-policy) |
+| `initdb.localeProvider` | string | - | `libc`, `icu` (PG 15+) or `builtin` (PG 17+) for template1 and new databases. Creation only, immutable. See [Locale and collation](#locale-and-collation) |
+| `initdb.locale` | string | image `LANG` | Provider locale: builtin `C`, `C.UTF-8` or `PG_UNICODE_FAST` (PG 18+); an ICU locale; or a libc locale. Required for `icu` and `builtin` |
+| `initdb.encoding` | string | image locale's (`UTF8`) | Server encoding of template1 |
 
 ## Status
 
@@ -527,6 +530,84 @@ The standard `PG*` env vars are consumed automatically by `libpq`-based clients
 (`psql`, most drivers). For a URL-style DSN, compose
 `postgres://$(PGUSER):$(PGPASSWORD)@$(PGHOST):$(PGPORT)/$(PGDATABASE)`.
 
+## Locale and collation
+
+PostgreSQL sorts and compares text with a *collation*, which a *locale
+provider* supplies. Without `spec.initdb`, the official images initialize the
+data directory with `LANG=en_US.utf8` and the `libc` provider: collation then
+comes from the image's C library. The sort order of that library can change
+under a running database:
+
+- **Changing the C library family.** glibc (Debian images) and musl (alpine
+  images) sort differently. musl sorts `en_US.utf8` like `C`, by code point.
+- **A new C library version.** glibc 2.28 changed the order of many strings.
+  Later releases, such as the Debian bookworm → trixie move, can also differ.
+
+PostgreSQL stores B-tree indexes in collation order, so after such a change
+every index on a text column may be silently out of order until it is
+rebuilt. Lookups can then miss rows and unique indexes can admit
+duplicates. musl doesn't report a collation version, so PostgreSQL can't
+even warn about it.
+
+For **new Clusters**, choose the provider and locale at initialization:
+
+```yaml
+spec:
+  image: postgres:18
+  initdb:
+    localeProvider: builtin   # PostgreSQL 17+
+    locale: C.UTF-8
+```
+
+| `localeProvider` | `locale` | Notes |
+|---|---|---|
+| `builtin` (PG 17+) | `C`, `C.UTF-8`, `PG_UNICODE_FAST` (PG 18+) | **Recommended.** Collation is part of PostgreSQL itself: stable across images, C libraries and OS releases, and fast. `C.UTF-8` sorts by code point (`B` < `a`) and has Unicode-aware `upper()`/`lower()` and character classes. `PG_UNICODE_FAST` adds full Unicode case mapping. Requires `UTF8` |
+| `icu` (PG 15+) | ICU locale, e.g. `en-US`, `und-u-ks-level2` | Language-aware ordering, independent of the C library. Its order still changes with ICU major versions, which PostgreSQL detects (collation version warnings) |
+| `libc` | C library locale, e.g. `en_US.UTF-8` (default: the image's `LANG`) | The default behaviour, with the risks above |
+
+`initdb.encoding` sets the server encoding (default: that of the image's
+locale, `UTF8`).
+
+The setting is passed to the image as `POSTGRES_INITDB_ARGS`, and it only
+takes effect when the data directory is first created:
+
+- **Creation only.** It can only be set when the Cluster is created, and
+  can't be changed, added or removed later. A Cluster whose data comes from
+  an [existing volume](#starting-on-a-pre-existing-volume) or a
+  [physical restore](restores.md#physical-restore-pgbackrest), and every
+  standby, keep the provider the data was initialized with.
+- **Applies to every database.** Databases that pgop creates use
+  `template1`, so they inherit the provider and locale. Applications can
+  still use other collations per column or query (`COLLATE "und-x-icu"`,
+  `COLLATE "en-US-x-icu"`) where they need language-aware ordering.
+- **Order-dependent behaviour changes.** With `C.UTF-8`, `ORDER BY` on text
+  is by code point, not alphabetical in a language's sense. Check
+  applications that rely on case-insensitive-looking sort orders.
+- **Version and syntax checks.** Clusters whose image is too old for the
+  chosen provider or locale are reported in the `Available` condition, and
+  no StatefulSet is created. `locale` and `encoding` accept only letters,
+  digits and `_.@=-`.
+
+### Changing the provider of an existing Cluster
+
+A database's locale provider can't be changed in place. Move the data with a
+logical dump and restore into a new Cluster:
+
+1. Create a new Cluster with `spec.initdb` (and the new image, if you're
+   also changing image families), plus its Roles and Databases.
+2. Stop writes to the old Cluster. Take a
+   [logical Backup](backups.md) of each Database, and
+   [restore](restores.md#logical-restore-pg_restore) each one into the
+   matching Database of the new Cluster (`clusterRef` names the new
+   Cluster).
+3. Point the applications at the new Cluster's Secrets and Service, verify,
+   then delete the old Cluster.
+
+Do **not** switch an existing Cluster between image families (for example
+`postgres:18` → `postgres:18-alpine`) or across C library releases without
+rebuilding its text indexes (`REINDEX DATABASE`). Changing families also
+changes the sort order your applications see, which a reindex can't undo.
+
 ## Supported Images
 
 Any Docker image compatible with the official PostgreSQL image environment
@@ -547,6 +628,48 @@ privilege 17).
 For extensions that ship outside the base image (e.g. PostGIS, TimescaleDB),
 set `spec.image` to an image that bundles them, such as `postgis/postgis:18-3.5`.
 See [Databases → Extensions](databases.md#common-extensions).
+
+### Example: pgvector
+
+The `pgvector/pgvector` images are the official `postgres` images (Debian)
+with pgvector added, so they work as `spec.image`. A tag such as `pg18-trixie`
+doesn't start with the major version, so set `postgresMajorVersion`:
+
+```yaml
+apiVersion: pgop.ruck.io/v1alpha1
+kind: Cluster
+metadata:
+  name: vectors
+spec:
+  image: pgvector/pgvector:pg18-trixie
+  postgresMajorVersion: 18
+  initdb:                       # new Clusters: see Locale and collation
+    localeProvider: builtin
+    locale: C.UTF-8
+  rolePolicy:
+    allowedExtensions: [vector] # pgvector is not a trusted extension
+---
+apiVersion: pgop.ruck.io/v1alpha1
+kind: Database
+metadata:
+  name: app
+spec:
+  clusterRef:
+    name: vectors
+  owner: app-user
+  extensions:
+    - name: vector              # the extension name is "vector", not "pgvector"
+```
+
+pgvector's control file doesn't mark it `trusted`, so a Database can only
+install it when the Cluster lists it in `rolePolicy.allowedExtensions`. pgop
+then installs it as a superuser (see [Role policy](#role-policy)). Without
+that entry the Database reports `ExtensionNotAllowed`.
+
+Switching an existing Cluster to the pgvector image of the same major version
+and Debian release keeps the data directory as it is. If the Debian release
+changes too (for example bookworm → trixie), see the warning under
+[Locale and collation](#locale-and-collation).
 
 While a [physical Backup](backups.md#physical-backups-pgbackrest) names the
 Cluster, the official `postgres:<major>` image (16, 17, 18) is replaced by

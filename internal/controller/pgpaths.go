@@ -111,8 +111,19 @@ func parsePostgresMajor(image string) int {
 // cannot be determined, so the reconcile fails with a clear condition rather than
 // guessing a layout and risking data loss.
 func resolvePostgresLayout(cluster *postgresv1alpha1.Cluster) (postgresLayout, error) {
+	major, err := resolvePostgresMajor(cluster)
+	if err != nil {
+		return postgresLayout{}, err
+	}
+	return layoutForMajor(major), nil
+}
+
+// resolvePostgresMajor returns the Cluster's PostgreSQL major version:
+// spec.postgresMajorVersion when set, otherwise parsed from the (defaulted)
+// image tag. It returns an error when the version cannot be determined.
+func resolvePostgresMajor(cluster *postgresv1alpha1.Cluster) (int, error) {
 	if cluster.Spec.PostgresMajorVersion != nil {
-		return layoutForMajor(int(*cluster.Spec.PostgresMajorVersion)), nil
+		return int(*cluster.Spec.PostgresMajorVersion), nil
 	}
 
 	image := cluster.Spec.Image
@@ -121,9 +132,9 @@ func resolvePostgresLayout(cluster *postgresv1alpha1.Cluster) (postgresLayout, e
 	}
 	major := parsePostgresMajor(image)
 	if major == 0 {
-		return postgresLayout{}, fmt.Errorf(
+		return 0, fmt.Errorf(
 			"cannot determine PostgreSQL major version from image %q; set spec.postgresMajorVersion explicitly",
 			image)
 	}
-	return layoutForMajor(major), nil
+	return major, nil
 }
