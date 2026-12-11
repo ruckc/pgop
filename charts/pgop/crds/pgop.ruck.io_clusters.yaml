@@ -67,6 +67,75 @@ spec:
                   image is the PostgreSQL container image to use.
                   Must be compatible with the official PostgreSQL image environment variables.
                 type: string
+              initdb:
+                description: |-
+                  initdb sets how the data directory is initialized: the locale provider
+                  (libc, icu or builtin), the locale and the encoding of template1, and
+                  so of every database the operator creates later. It only takes effect
+                  when the data directory is first created. A Cluster that starts from
+                  an existing volume, or whose data comes from a physical Restore, keeps
+                  the provider its data was initialized with.
+
+                  Without it (the default), initdb uses the image's environment
+                  (LANG=en_US.utf8 in the official images), so collation comes from the
+                  operating system's C library. Its sort order can change with the
+                  image's C library (glibc or musl) or its version, which silently
+                  invalidates indexes on text columns. The builtin provider
+                  (PostgreSQL 17+) keeps collation inside PostgreSQL and is recommended
+                  for new Clusters.
+
+                  It can only be set when the Cluster is created and cannot be changed,
+                  added or removed afterwards.
+                properties:
+                  encoding:
+                    description: |-
+                      encoding is the server encoding of template1, for example UTF8. It
+                      defaults to the encoding of the image's locale (UTF8 in the official
+                      images).
+                    maxLength: 32
+                    minLength: 1
+                    pattern: ^[A-Za-z0-9_-]+$
+                    type: string
+                  locale:
+                    description: |-
+                      locale is the provider's locale:
+                        - builtin: C, C.UTF-8, or PG_UNICODE_FAST (PostgreSQL 18+);
+                        - icu: an ICU locale such as "en-US" or "und-u-ks-level2";
+                        - libc: a C library locale such as "en_US.UTF-8", which also sets
+                          the other locale categories.
+                      Required for icu and builtin. For libc it defaults to the image's LANG.
+                    maxLength: 64
+                    minLength: 1
+                    pattern: ^[A-Za-z0-9_.@=-]+$
+                    type: string
+                  localeProvider:
+                    description: |-
+                      localeProvider is the locale provider of template1 and of the
+                      databases created from it: libc (the C library), icu (PostgreSQL 15+)
+                      or builtin (PostgreSQL 17+). builtin with C.UTF-8 sorts by code point,
+                      whatever C library the image has.
+                    enum:
+                    - libc
+                    - icu
+                    - builtin
+                    type: string
+                required:
+                - localeProvider
+                type: object
+                x-kubernetes-validations:
+                - message: initdb is immutable
+                  rule: self == oldSelf
+                - message: locale is required for the icu and builtin providers
+                  rule: self.localeProvider == 'libc' || has(self.locale)
+                - message: the builtin provider supports the locales C, C.UTF-8 and
+                    PG_UNICODE_FAST (PostgreSQL 18+)
+                  rule: self.localeProvider != 'builtin' || !has(self.locale) || self.locale
+                    in ['C', 'C.UTF-8', 'PG_UNICODE_FAST']
+                - message: the builtin locales C.UTF-8 and PG_UNICODE_FAST require
+                    the UTF8 encoding
+                  rule: '!(self.localeProvider == ''builtin'' && has(self.locale)
+                    && self.locale != ''C'' && has(self.encoding)) || self.encoding.upperAscii()
+                    in [''UTF8'', ''UTF-8'']'
               parameters:
                 additionalProperties:
                   type: string
@@ -533,6 +602,8 @@ spec:
                   rule: '!(has(self.secretName) && has(self.issuerRef))'
             type: object
             x-kubernetes-validations:
+            - message: initdb can only be set when the Cluster is created
+              rule: has(self.initdb) == has(oldSelf.initdb)
             - message: podSecurity can only be removed while it is 999:999; set runAsUser
                 and runAsGroup to 999 first
               rule: '!has(oldSelf.podSecurity) || has(self.podSecurity) || (oldSelf.podSecurity.runAsUser
