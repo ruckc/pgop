@@ -22,6 +22,28 @@ This installs the CRDs and deploys the operator into the `pgop-system` namespace
 Running the same command again does **not** upgrade the CRDs. See
 [Upgrading the operator](../upgrading.md#upgrading-the-operator).
 
+The chart and the operator images are public on ghcr.io, and pulling them
+needs no login. If a pull fails with `403 Forbidden` or `denied: requested
+access to the resource is denied`, check these first:
+
+- **A stale ghcr.io login.** When Helm or Docker has credentials saved for
+  ghcr.io, it sends them instead of pulling anonymously, and GHCR rejects an
+  expired or revoked token with 403, even for a public package. Remove them
+  and retry:
+
+    ```bash
+    helm registry logout ghcr.io
+    docker logout ghcr.io
+    ```
+
+    In CI, drop the `ghcr.io` login step before the pull, or give it a valid
+    token.
+
+- **The package path.** The chart is `oci://ghcr.io/ruckc/charts/pgop`. A
+  path that doesn't exist (for example `oci://ghcr.io/ruckc/pgop/charts/pgop`)
+  also gets 403. A version that doesn't exist gets
+  `manifest unknown` instead: use `--version 1.2.1`, without a `v`.
+
 ## Install from Source
 
 ### Clone the Repository
