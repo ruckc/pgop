@@ -1043,14 +1043,18 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		return err
 	}
 	// A data volume left behind by an earlier StatefulSet may be owned by
-	// another UID/GID: change its ownership on the first start (a no-op when
-	// it already is the desired owner).
+	// another UID/GID when spec.podSecurity is not the default: change its
+	// ownership on the first start. Volumes reused with the default identity
+	// are assumed to be 999-owned (pods before podSecurity always ran as
+	// 999:999), so such Clusters keep starting without a root container
+	// (restricted Pod Security).
 	dataOwnerAnnotation := owner
-	if existingVolume {
+	migrateVolume := existingVolume && owner != postgresOwner(defaultPostgresID, defaultPostgresID)
+	if migrateVolume {
 		dataOwnerAnnotation = dataOwnerUnknown
 	}
-	if layout.NeedsVolumeFix() || existingVolume {
-		initContainers = withVolumePermissions(initContainers, existingVolume)
+	if layout.NeedsVolumeFix() || migrateVolume {
+		initContainers = withVolumePermissions(initContainers, migrateVolume)
 	}
 	containers := append([]corev1.Container{container}, sidecars...)
 

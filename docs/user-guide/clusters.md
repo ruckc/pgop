@@ -387,11 +387,14 @@ first, wait for the change to roll out, then remove it.
 Only the data volume is changed: tablespaces or a `pg_wal` on another volume
 (symbolic links are not followed) keep their ownership.
 
-A Cluster created on a pre-existing data volume (see
-[Starting on a pre-existing volume](#starting-on-a-pre-existing-volume)) gets
-the ownership change on its first start, since the volume may have been owned
-by another UID. This includes the root init container, which needs the
-`baseline` Pod Security level.
+A Cluster with a non-default `podSecurity` created on a pre-existing data
+volume (see [Starting on a pre-existing volume](#starting-on-a-pre-existing-volume))
+gets the ownership change on its first start, since the volume may have been
+owned by another UID. This includes the root init container, which needs the
+`baseline` Pod Security level. With the default 999:999, a reused volume is
+assumed to be owned by 999. To reuse a volume a Cluster with another
+`podSecurity` left behind, create the new Cluster with that `podSecurity`
+first, then change it.
 
 ## Storage Retention
 
