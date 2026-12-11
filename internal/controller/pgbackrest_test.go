@@ -386,7 +386,7 @@ var _ = Describe("Physical backups (envtest)", func() {
 		Expect(pb).NotTo(BeNil())
 		Expect(pb.Status).To(Equal(metav1.ConditionFalse))
 		Expect(pb.Reason).To(Equal("Disabled"))
-		Expect(after.Spec.Template.Spec.Volumes).To(BeEmpty())
+		Expect(withoutWritable(after.Spec.Template.Spec.Volumes)).To(BeEmpty())
 		Expect(k8sClient.Get(ctx, req.NamespacedName, svc)).To(Succeed())
 		Expect(svc.Spec.Ports).To(HaveLen(1))
 		err = k8sClient.Get(ctx, client.ObjectKeyFromObject(tlsSecret), &corev1.Secret{})

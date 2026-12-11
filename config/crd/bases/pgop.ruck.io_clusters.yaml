@@ -184,6 +184,38 @@ spec:
                     ''max_wal_senders'', ''port'', ''primary_conninfo'', ''primary_slot_name'',
                     ''restore_command'', ''ssl'', ''ssl_cert_file'', ''ssl_key_file'',
                     ''ssl_min_protocol_version'', ''unix_socket_directories'', ''wal_level''])'
+              podSecurity:
+                description: |-
+                  podSecurity sets the user and group the PostgreSQL processes run as.
+                  Unset, they run as 999:999, the postgres user of the official Debian
+                  image. Set 70:70 for the official Alpine image, or a high UID/GID for
+                  policies that require one. Changing it on an existing Cluster restarts
+                  the pods once and changes the ownership of the data volume (a root init
+                  container runs chown -R; the time grows with the number of files).
+                  Removing podSecurity is refused while it is not 999:999: set 999:999
+                  first, wait for the restart, then remove it.
+                properties:
+                  runAsGroup:
+                    default: 999
+                    description: |-
+                      runAsGroup is the GID of the PostgreSQL processes, the group of the
+                      data directory and the pod fsGroup.
+                    format: int64
+                    maximum: 2147483647
+                    minimum: 1
+                    type: integer
+                  runAsUser:
+                    default: 999
+                    description: |-
+                      runAsUser is the UID of the PostgreSQL processes and the owner of the
+                      data directory. The image's entrypoint must work with it: the official
+                      images do with any UID (they wrap initdb with nss_wrapper when the UID
+                      has no passwd entry).
+                    format: int64
+                    maximum: 2147483647
+                    minimum: 1
+                    type: integer
+                type: object
               port:
                 default: 5432
                 description: port is the port PostgreSQL listens on
@@ -572,6 +604,10 @@ spec:
             x-kubernetes-validations:
             - message: initdb can only be set when the Cluster is created
               rule: has(self.initdb) == has(oldSelf.initdb)
+            - message: podSecurity can only be removed while it is 999:999; set runAsUser
+                and runAsGroup to 999 first
+              rule: '!has(oldSelf.podSecurity) || has(self.podSecurity) || (oldSelf.podSecurity.runAsUser
+                == 999 && oldSelf.podSecurity.runAsGroup == 999)'
           status:
             description: status defines the observed state of Cluster
             properties:

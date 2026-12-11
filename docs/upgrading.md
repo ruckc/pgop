@@ -125,6 +125,27 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
+## Unreleased: read-only root filesystem, probes, configurable UID/GID
+
+- **Every Cluster's pods restart once on this upgrade.** The PostgreSQL
+  container (and the pgbackrest sidecar) now run with a read-only root
+  filesystem, with `emptyDir` volumes for `/var/run/postgresql` and `/tmp`.
+  The probes changed (below), and on PostgreSQL 16 and 17 the
+  `volume-permissions` init container's script and environment changed too.
+  Single-instance Clusters are down for the restart of their only pod. Plan
+  a maintenance window if that matters.
+- **More tolerant probes.** The `pg_isready` probes had a 1s timeout, and a
+  liveness probe restarted the server after 30s of failures. Under sandboxed
+  runtimes (gVisor) or on busy nodes, the exec alone could exceed 1s, and
+  kubelet restarted healthy servers. Now every probe has a 5s timeout. A
+  startup probe allows up to 30 minutes for `initdb` and crash recovery.
+  Liveness restarts the server only after a minute of failures, and
+  readiness marks the pod unready after 30s.
+- **Custom images** must not write outside the data volume,
+  `/var/run/postgresql` and `/tmp` (the official images do not).
+- New, opt-in: `spec.podSecurity.runAsUser` / `runAsGroup` (default
+  999:999). See [Clusters → Pod security](user-guide/clusters.md#pod-security).
+
 ## v1.0.0: schema owners follow the grantee policy
 
 - **`schemas[].owner` is checked like a grantee.** It must be a role managed

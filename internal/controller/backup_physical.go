@@ -192,7 +192,7 @@ func (r *BackupReconciler) physicalCronJob(backup *postgresv1alpha1.Backup, clus
 							// Never: a failed attempt's pod (and its log) is
 							// kept; the Job retries in a new pod.
 							RestartPolicy:   corev1.RestartPolicyNever,
-							SecurityContext: pgbackrestPodSecurityContext(),
+							SecurityContext: pgbackrestPodSecurityContext(cluster),
 							Containers: []corev1.Container{{
 								Name:            pgbackrestContainerName,
 								Image:           pgbackrestImage(backup),
