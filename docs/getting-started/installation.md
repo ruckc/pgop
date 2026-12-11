@@ -23,26 +23,34 @@ Running the same command again does **not** upgrade the CRDs. See
 [Upgrading the operator](../upgrading.md#upgrading-the-operator).
 
 The chart and the operator images are public on ghcr.io, and pulling them
-needs no login. If a pull fails with `403 Forbidden` or `denied: requested
-access to the resource is denied`, check these first:
+needs no login. If a pull fails with `403 Forbidden`, Helm's wording tells you
+which of two causes you have:
 
-- **A stale ghcr.io login.** When Helm or Docker has credentials saved for
-  ghcr.io, it sends them instead of pulling anonymously, and GHCR rejects an
-  expired or revoked token with 403, even for a public package. Remove them
-  and retry:
+- **`failed to fetch oauth token: ... 403 Forbidden`: a stale ghcr.io
+  login.** When Helm has credentials saved for ghcr.io, in its own registry
+  config or in Docker's `config.json` (which it also reads), it sends them
+  instead of pulling anonymously. GHCR rejects an expired or revoked token
+  with 403, even for a public package. Remove the saved login and retry. Each
+  command reports "not logged in" when it has nothing to remove, which is
+  harmless:
 
     ```bash
-    helm registry logout ghcr.io
-    docker logout ghcr.io
+    helm registry logout ghcr.io || true
+    docker logout ghcr.io || true
     ```
 
-    In CI, drop the `ghcr.io` login step before the pull, or give it a valid
-    token.
+    Both act on the files `HELM_REGISTRY_CONFIG` and `DOCKER_CONFIG` point
+    to, which CI jobs often set; a Docker credential helper may hold the
+    login instead. In CI, drop the `ghcr.io` login step before the pull, or
+    give it a valid token.
 
-- **The package path.** The chart is `oci://ghcr.io/ruckc/charts/pgop`. A
-  path that doesn't exist (for example `oci://ghcr.io/ruckc/pgop/charts/pgop`)
-  also gets 403. A version that doesn't exist gets
-  `manifest unknown` instead: use `--version 1.2.1`, without a `v`.
+- **`failed to fetch anonymous token: ... 403 Forbidden`: a wrong package
+  path.** The chart is `oci://ghcr.io/ruckc/charts/pgop`; any path that
+  doesn't exist (for example `oci://ghcr.io/ruckc/pgop/charts/pgop`) gets 403.
+
+A version that doesn't exist fails differently, with
+`ghcr.io/ruckc/charts/pgop:<version>: not found`. Use the bare version (for
+example `--version 1.2.1`), not the git tag `v1.2.1`.
 
 ## Install from Source
 
