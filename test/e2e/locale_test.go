@@ -68,9 +68,9 @@ spec:
 			Eventually(func(g Gomega) {
 				out, err := kubectl("exec", name+"-0", "-c", "postgresql", "--",
 					"psql", "-U", "pgop_operator", "-d", "postgres", "-tAc",
-					"SELECT datlocprovider::text || '/' || datlocale FROM pg_database WHERE datname = 'template1'")
+					"SELECT datlocprovider::text || '/' || datlocale || '/' || datcollate || '/' || datctype FROM pg_database WHERE datname = 'template1'")
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(strings.TrimSpace(out)).To(Equal("b/C.UTF-8"))
+				g.Expect(strings.TrimSpace(out)).To(Equal("b/C.UTF-8/C.UTF-8/C.UTF-8"))
 			}).Should(Succeed())
 		})
 	})

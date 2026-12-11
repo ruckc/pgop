@@ -95,14 +95,37 @@ func initdbArgs(spec *postgresv1alpha1.InitdbSpec, major int) (string, error) {
 			return "", fmt.Errorf("the builtin provider supports the locales C, C.UTF-8 and %s, not %q",
 				builtinLocaleUnicodeFast, spec.Locale)
 		}
-		args = append(args, "--builtin-locale="+spec.Locale)
+		if spec.Locale != "C" && spec.Encoding != "" && !isUTF8(spec.Encoding) {
+			return "", fmt.Errorf("the builtin locale %s requires the UTF8 encoding, not %q", spec.Locale, spec.Encoding)
+		}
+		// initdb still takes LC_COLLATE and LC_CTYPE from the image's
+		// environment (LANG), and PostgreSQL uses LC_CTYPE for a few things
+		// the builtin provider does not cover, such as the full-text search
+		// parser. Set them to the matching C locale so the database does not
+		// depend on the image's C library locales.
+		libcLocale := "C"
+		if spec.Locale != "C" {
+			libcLocale = "C.UTF-8"
+		}
+		args = append(args, "--locale="+libcLocale, "--builtin-locale="+spec.Locale)
 	default:
 		return "", fmt.Errorf("unknown spec.initdb.localeProvider %q", spec.LocaleProvider)
 	}
-	if spec.Encoding != "" {
+	switch {
+	case spec.Encoding != "":
 		args = append(args, "--encoding="+spec.Encoding)
+	case spec.LocaleProvider == postgresv1alpha1.LocaleProviderBuiltin:
+		// --locale=C would otherwise make initdb choose SQL_ASCII.
+		args = append(args, "--encoding=UTF8")
 	}
 	return strings.Join(args, " "), nil
+}
+
+// isUTF8 reports whether encoding names UTF8, which initdb also accepts as
+// UTF-8, utf_8 or UNICODE.
+func isUTF8(encoding string) bool {
+	e := strings.NewReplacer("-", "", "_", "").Replace(strings.ToUpper(encoding))
+	return e == "UTF8" || e == "UNICODE"
 }
 
 // initdbEnv returns the POSTGRES_INITDB_ARGS variable for the Cluster, or nil

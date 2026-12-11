@@ -44,11 +44,17 @@ var _ = Describe("initdbArgs", func() {
 		},
 		Entry("unset", nil, 18, ""),
 		Entry("builtin C.UTF-8", spec(postgresv1alpha1.LocaleProviderBuiltin, "C.UTF-8", ""), 17,
-			"--locale-provider=builtin --builtin-locale=C.UTF-8"),
+			"--locale-provider=builtin --locale=C.UTF-8 --builtin-locale=C.UTF-8 --encoding=UTF8"),
+		Entry("builtin C defaults to UTF8", spec(postgresv1alpha1.LocaleProviderBuiltin, "C", ""), 18,
+			"--locale-provider=builtin --locale=C --builtin-locale=C --encoding=UTF8"),
+		Entry("builtin C.UTF-8 with UNICODE", spec(postgresv1alpha1.LocaleProviderBuiltin, "C.UTF-8", "UNICODE"), 18,
+			"--locale-provider=builtin --locale=C.UTF-8 --builtin-locale=C.UTF-8 --encoding=UNICODE"),
 		Entry("builtin C with encoding", spec(postgresv1alpha1.LocaleProviderBuiltin, "C", "SQL_ASCII"), 18,
-			"--locale-provider=builtin --builtin-locale=C --encoding=SQL_ASCII"),
+			"--locale-provider=builtin --locale=C --builtin-locale=C --encoding=SQL_ASCII"),
+		Entry("builtin C.UTF-8 with UTF-8 spelled with a dash", spec(postgresv1alpha1.LocaleProviderBuiltin, "C.UTF-8", "utf-8"), 18,
+			"--locale-provider=builtin --locale=C.UTF-8 --builtin-locale=C.UTF-8 --encoding=utf-8"),
 		Entry("builtin PG_UNICODE_FAST on 18", spec(postgresv1alpha1.LocaleProviderBuiltin, "PG_UNICODE_FAST", "UTF8"), 18,
-			"--locale-provider=builtin --builtin-locale=PG_UNICODE_FAST --encoding=UTF8"),
+			"--locale-provider=builtin --locale=C.UTF-8 --builtin-locale=PG_UNICODE_FAST --encoding=UTF8"),
 		Entry("icu", spec(postgresv1alpha1.LocaleProviderICU, "und-u-ks-level2", ""), 16,
 			"--locale-provider=icu --icu-locale=und-u-ks-level2"),
 		Entry("libc with locale", spec(postgresv1alpha1.LocaleProviderLibc, "en_US.UTF-8", ""), 15,
@@ -70,6 +76,8 @@ var _ = Describe("initdbArgs", func() {
 		Entry("shell syntax in locale", spec(postgresv1alpha1.LocaleProviderLibc, "en;id", ""), 18, "contains characters"),
 		Entry("shell syntax in encoding", spec(postgresv1alpha1.LocaleProviderLibc, "", "$(id)"), 18, "contains characters"),
 		Entry("locale characters in encoding", spec(postgresv1alpha1.LocaleProviderLibc, "", "UTF.8"), 18, "encoding"),
+		Entry("builtin C.UTF-8 with LATIN1", spec(postgresv1alpha1.LocaleProviderBuiltin, "C.UTF-8", "LATIN1"), 18, "requires the UTF8 encoding"),
+		Entry("PG_UNICODE_FAST with SQL_ASCII", spec(postgresv1alpha1.LocaleProviderBuiltin, "PG_UNICODE_FAST", "SQL_ASCII"), 18, "requires the UTF8 encoding"),
 	)
 })
 
@@ -178,7 +186,7 @@ var _ = Describe("Cluster initdb", func() {
 			Expect(reconcileCluster(c)).To(Succeed())
 			v, ok := initdbVar(postgresEnv(c))
 			Expect(ok).To(BeTrue())
-			Expect(v).To(Equal("--locale-provider=builtin --builtin-locale=C.UTF-8"))
+			Expect(v).To(Equal("--locale-provider=builtin --locale=C.UTF-8 --builtin-locale=C.UTF-8 --encoding=UTF8"))
 		})
 
 		It("leaves the pod template of Clusters without spec.initdb unchanged", func() {
