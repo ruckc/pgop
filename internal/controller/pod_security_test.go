@@ -140,14 +140,15 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		Expect(env).To(HaveKeyWithValue("PG_GID", "10999"))
 		Expect(env).To(HaveKeyWithValue("DATA_DIR", "/var/lib/postgresql"))
 		Expect(env).To(HaveKeyWithValue("PGDATA", "/var/lib/postgresql/18/docker"))
-		Expect(sts.Annotations).To(HaveKeyWithValue(AnnotationDataOwner, "999:999"))
+		Expect(env).To(HaveKeyWithValue("CHOWN_ALL", "true"))
+		Expect(sts.Annotations).To(HaveKeyWithValue(AnnotationDataOwner, dataOwnerUnknown))
 
 		// Not rolled out yet: nothing changes.
 		gen := sts.Generation
 		reconcileOnce()
 		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
 		Expect(sts.Generation).To(Equal(gen))
-		Expect(sts.Annotations).To(HaveKeyWithValue(AnnotationDataOwner, "999:999"))
+		Expect(sts.Annotations).To(HaveKeyWithValue(AnnotationDataOwner, dataOwnerUnknown))
 
 		// The StatefulSet controller rolled every pod out: record the owner,
 		// then drop the init container.
@@ -172,20 +173,74 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		Expect(sts.Generation).To(Equal(gen))
 	})
 
-	It("adds the init container when the pod template runs as another UID than the recorded owner", func() {
+	It("keeps the ownership change on a StatefulSet without the data-owner annotation", func() {
+		r, nn := create("postgres:18", nil)
+		reconcileOnce := func() {
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+		}
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		// A StatefulSet created before the annotation existed.
+		delete(sts.Annotations, AnnotationDataOwner)
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+
+		c := &postgresv1alpha1.Cluster{}
+		Expect(k8sClient.Get(ctx, nn, c)).To(Succeed())
+		c.Spec.PodSecurity = &postgresv1alpha1.PodSecuritySpec{RunAsUser: 1000, RunAsGroup: 1000}
+		Expect(k8sClient.Update(ctx, c)).To(Succeed())
+		// Reconciled repeatedly before the pods have rolled out: the
+		// ownership change must stay in the template.
+		for range 3 {
+			reconcileOnce()
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(sts.Annotations).To(HaveKeyWithValue(AnnotationDataOwner, dataOwnerUnknown))
+			Expect(sts.Spec.Template.Spec.InitContainers).To(HaveLen(1))
+			Expect(envOf(sts.Spec.Template.Spec.InitContainers[0])).To(HaveKeyWithValue("CHOWN_ALL", "true"))
+		}
+	})
+
+	It("keeps the ownership change when a UID change is reverted before it rolled out", func() {
+		r, nn := create("postgres:18", nil)
+		reconcileOnce := func() {
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+		}
+		c := &postgresv1alpha1.Cluster{}
+		Expect(k8sClient.Get(ctx, nn, c)).To(Succeed())
+		c.Spec.PodSecurity = &postgresv1alpha1.PodSecuritySpec{RunAsUser: 1000, RunAsGroup: 1000}
+		Expect(k8sClient.Update(ctx, c)).To(Succeed())
+		reconcileOnce()
+
+		Expect(k8sClient.Get(ctx, nn, c)).To(Succeed())
+		c.Spec.PodSecurity = &postgresv1alpha1.PodSecuritySpec{RunAsUser: 999, RunAsGroup: 999}
+		Expect(k8sClient.Update(ctx, c)).To(Succeed())
+		reconcileOnce()
+		reconcileOnce()
+
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		Expect(*sts.Spec.Template.Spec.SecurityContext.RunAsUser).To(Equal(int64(999)))
+		Expect(sts.Annotations).To(HaveKeyWithValue(AnnotationDataOwner, dataOwnerUnknown))
+		Expect(sts.Spec.Template.Spec.InitContainers).To(HaveLen(1))
+		Expect(envOf(sts.Spec.Template.Spec.InitContainers[0])).To(HaveKeyWithValue("PG_UID", "999"))
+		Expect(envOf(sts.Spec.Template.Spec.InitContainers[0])).To(HaveKeyWithValue("CHOWN_ALL", "true"))
+	})
+
+	It("stamps the data owner on an unannotated StatefulSet without restarting it", func() {
 		r, nn := create("postgres:18", nil)
 		sts := &appsv1.StatefulSet{}
 		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
-		// A StatefulSet from before the annotation existed, mid-change back.
 		delete(sts.Annotations, AnnotationDataOwner)
-		other := int64(10999)
-		sts.Spec.Template.Spec.SecurityContext.RunAsUser = &other
 		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		gen := sts.Generation
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
-		Expect(*sts.Spec.Template.Spec.SecurityContext.RunAsUser).To(Equal(int64(999)))
-		Expect(sts.Spec.Template.Spec.InitContainers).To(HaveLen(1))
+		Expect(sts.Annotations).To(HaveKeyWithValue(AnnotationDataOwner, "999:999"))
+		Expect(sts.Spec.Template.Spec.InitContainers).To(BeEmpty())
+		Expect(sts.Generation).To(Equal(gen))
 	})
 
 	It("refuses to remove podSecurity unless it is 999:999", func() {
@@ -214,3 +269,27 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		Expect(k8sClient.Create(ctx, cluster)).NotTo(Succeed())
 	})
 })
+
+// withoutWritable drops the writable emptyDir volumes every PostgreSQL pod
+// has (postgresWritableVolumes), so tests can assert the feature-specific
+// volumes.
+func withoutWritable(vols []corev1.Volume) []corev1.Volume {
+	out := make([]corev1.Volume, 0, len(vols))
+	for _, v := range vols {
+		if v.Name != postgresSocketVolume && v.Name != postgresTmpVolume {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// mountsWithoutWritable is withoutWritable for container volume mounts.
+func mountsWithoutWritable(mounts []corev1.VolumeMount) []corev1.VolumeMount {
+	out := make([]corev1.VolumeMount, 0, len(mounts))
+	for _, m := range mounts {
+		if m.Name != postgresSocketVolume && m.Name != postgresTmpVolume {
+			out = append(out, m)
+		}
+	}
+	return out
+}

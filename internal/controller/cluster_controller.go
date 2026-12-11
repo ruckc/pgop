@@ -984,18 +984,30 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	if replication {
 		initContainers, volumes = applyReplicationTemplate(cluster, secret.Name, layout, &container, volumes)
 	}
-	withVolumePermissions := func(initContainers []corev1.Container) []corev1.Container {
+	owner := postgresOwner(postgresIDs(cluster))
+	withVolumePermissions := func(initContainers []corev1.Container, chownAll bool) []corev1.Container {
 		return append([]corev1.Container{
-			buildVolumePermissionsInitContainer(cluster, container.Image, layout, cluster.Spec.Resources),
+			buildVolumePermissionsInitContainer(cluster, container.Image, layout, cluster.Spec.Resources, chownAll),
 		}, initContainers...)
 	}
-	owner := postgresOwner(postgresIDs(cluster))
 
 	sts := &appsv1.StatefulSet{}
 	err = r.Get(ctx, types.NamespacedName{Name: stsName, Namespace: cluster.Namespace}, sts)
 	if err == nil {
-		if needsVolumePermissions(cluster, layout, sts) {
-			initContainers = withVolumePermissions(initContainers)
+		// Record the data owner before the template changes (see
+		// recordedDataOwner); while it is not the desired owner, the pods
+		// change the ownership of the whole volume before PostgreSQL starts.
+		recorded := recordedDataOwner(sts, owner)
+		metaChanged := sts.Annotations[AnnotationDataOwner] != recorded
+		if metaChanged {
+			if sts.Annotations == nil {
+				sts.Annotations = map[string]string{}
+			}
+			sts.Annotations[AnnotationDataOwner] = recorded
+		}
+		migrating := recorded != owner
+		if layout.NeedsVolumeFix() || migrating {
+			initContainers = withVolumePermissions(initContainers, migrating)
 		}
 		containers := append([]corev1.Container{container}, sidecars...)
 		if backup == nil && len(sts.Spec.Template.Spec.Containers) > 0 {
@@ -1005,16 +1017,14 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		if pausedForRestore(cluster) {
 			replicas = 0
 		}
-		if err := r.convergeStatefulSet(ctx, sts, replicas, labels, containers, initContainers,
+		if err := r.convergeStatefulSet(ctx, sts, metaChanged, replicas, labels, containers, initContainers,
 			volumes, postgresPodSecurityContext(cluster), desiredPVCRetentionPolicy(cluster)); err != nil {
 			return err
 		}
 		// Once every pod has run the ownership change, record the new owner:
-		// the next reconcile drops the init container again (PG >= 18).
-		if dataOwner(sts) != owner && ownershipRolledOut(sts, owner) {
-			if sts.Annotations == nil {
-				sts.Annotations = map[string]string{}
-			}
+		// the next reconcile drops the change (and on PG >= 18 the init
+		// container) again.
+		if migrating && ownershipRolledOut(sts, owner) {
 			sts.Annotations[AnnotationDataOwner] = owner
 			return r.Update(ctx, sts)
 		}
@@ -1033,16 +1043,14 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		return err
 	}
 	// A data volume left behind by an earlier StatefulSet may be owned by
-	// another UID/GID when spec.podSecurity is not the default (StatefulSets
-	// created before podSecurity existed always ran as 999:999): change its
-	// ownership on the first start.
+	// another UID/GID: change its ownership on the first start (a no-op when
+	// it already is the desired owner).
 	dataOwnerAnnotation := owner
-	migrateVolume := existingVolume && owner != postgresOwner(defaultPostgresID, defaultPostgresID)
-	if migrateVolume {
-		dataOwnerAnnotation = "unknown"
+	if existingVolume {
+		dataOwnerAnnotation = dataOwnerUnknown
 	}
-	if layout.NeedsVolumeFix() || migrateVolume {
-		initContainers = withVolumePermissions(initContainers)
+	if layout.NeedsVolumeFix() || existingVolume {
+		initContainers = withVolumePermissions(initContainers, existingVolume)
 	}
 	containers := append([]corev1.Container{container}, sidecars...)
 
@@ -1229,32 +1237,33 @@ func templateOwner(sts *appsv1.StatefulSet) string {
 	return postgresOwner(uid, gid)
 }
 
-// dataOwner returns the "uid:gid" recorded as the owner of the data volume of
-// an existing StatefulSet: its AnnotationDataOwner, or (StatefulSets created
-// before the annotation existed) the identity of its pod template.
-func dataOwner(sts *appsv1.StatefulSet) string {
-	if owner := sts.Annotations[AnnotationDataOwner]; owner != "" {
-		return owner
-	}
-	return templateOwner(sts)
-}
+// dataOwnerUnknown is the AnnotationDataOwner value while the owner of the
+// data volume is not known: pods of the StatefulSet may run (or have run) as
+// different identities, or the volume predates the StatefulSet.
+const dataOwnerUnknown = "unknown"
 
-// needsVolumePermissions reports whether the pod gets the volume-permissions
-// init container: on PG <= 17, where the PVC is mounted directly at PGDATA,
-// and while the data volume may be owned by another UID/GID than
-// spec.podSecurity (the recorded owner, or the identity the current pod
-// template runs as, differs). sts is the existing StatefulSet (nil when it is
-// about to be created). New Clusters on PG >= 18 never need it, so their pods
-// have no root container.
-func needsVolumePermissions(cluster *postgresv1alpha1.Cluster, layout postgresLayout, sts *appsv1.StatefulSet) bool {
-	if layout.NeedsVolumeFix() {
-		return true
+// recordedDataOwner returns the data owner to record on an existing
+// StatefulSet before its pod template is converged onto the desired owner:
+//   - its AnnotationDataOwner; for StatefulSets created before the
+//     annotation existed, the identity its pod template runs as (all their
+//     pods ran as it);
+//   - dataOwnerUnknown when the pod template is about to change identity:
+//     until every pod has restarted on the new template, pods of either
+//     identity may have touched the volume (also when a change is reverted
+//     before it rolled out).
+//
+// It is never derived from a template that already runs as the new identity
+// without an ownership change having rolled out, so the change cannot be
+// skipped.
+func recordedDataOwner(sts *appsv1.StatefulSet, desired string) string {
+	recorded := sts.Annotations[AnnotationDataOwner]
+	if recorded == "" {
+		recorded = templateOwner(sts)
 	}
-	if sts == nil {
-		return false
+	if templateOwner(sts) != desired {
+		recorded = dataOwnerUnknown
 	}
-	desired := postgresOwner(postgresIDs(cluster))
-	return dataOwner(sts) != desired || templateOwner(sts) != desired
+	return recorded
 }
 
 // ownershipRolledOut reports whether all pods of a StatefulSet run a template
@@ -1280,20 +1289,19 @@ func ownershipRolledOut(sts *appsv1.StatefulSet, owner string) bool {
 const volumePermissionsContainerName = "volume-permissions"
 
 // volumePermissionsScript makes the data volume usable by the postgres user:
-//   - when the data directory exists and is owned by another UID/GID (the
-//     Cluster's spec.podSecurity changed), it changes the ownership of the
-//     whole volume (chown -R, which does not follow symlinks);
+//   - with CHOWN_ALL=true (while the recorded data owner is not the desired
+//     one), it changes the ownership of every file on the volume that is not
+//     owned by the postgres user, without following symlinks. It checks
+//     every file, so an interrupted run is completed on the next start;
 //   - otherwise it chowns the mount root when it is not owned by the postgres
 //     UID (provisioners that ignore fsGroup, e.g. Kind local-path);
 //   - on PG <= 17, where the mount root is PGDATA, it restricts it to 0700
 //     (initdb requires 0700 or 0750).
-//
-// It is a no-op when everything is already owned by the postgres user.
 const volumePermissionsScript = `set -e
 owner="$PG_UID:$PG_GID"
-if [ -e "$PGDATA" ] && [ "$(stat -c %u:%g "$PGDATA")" != "$owner" ]; then
+if [ "$CHOWN_ALL" = true ]; then
   echo "pgop: changing the ownership of $DATA_DIR to $owner"
-  chown -R "$owner" "$DATA_DIR"
+  find "$DATA_DIR" -xdev \( ! -user "$PG_UID" -o ! -group "$PG_GID" \) -exec chown -h "$owner" {} +
 elif [ "$(stat -c %u "$DATA_DIR")" != "$PG_UID" ]; then
   chown "$owner" "$DATA_DIR"
 fi
@@ -1302,11 +1310,12 @@ if [ "$DATA_DIR" = "$PGDATA" ]; then
 fi`
 
 // buildVolumePermissionsInitContainer builds the init container that fixes
-// the ownership of the data volume (see volumePermissionsScript). Non-root
-// processes cannot do this themselves. It runs as root with ALL capabilities
-// dropped except CHOWN, FOWNER and DAC_OVERRIDE, and mounts only the data
-// volume.
-func buildVolumePermissionsInitContainer(cluster *postgresv1alpha1.Cluster, image string, layout postgresLayout, resources corev1.ResourceRequirements) corev1.Container {
+// the ownership of the data volume (see volumePermissionsScript); chownAll
+// changes the ownership of the whole volume. Non-root processes cannot do
+// this themselves. It runs as root with ALL capabilities dropped except
+// CHOWN, FOWNER and DAC_OVERRIDE, and mounts only the data volume.
+func buildVolumePermissionsInitContainer(cluster *postgresv1alpha1.Cluster, image string, layout postgresLayout,
+	resources corev1.ResourceRequirements, chownAll bool) corev1.Container {
 	root := int64(0)
 	f, t := false, true
 	uid, gid := postgresIDs(cluster)
@@ -1319,6 +1328,7 @@ func buildVolumePermissionsInitContainer(cluster *postgresv1alpha1.Cluster, imag
 			{Name: envPGData, Value: layout.PGDATA},
 			{Name: "PG_UID", Value: strconv.FormatInt(uid, 10)},
 			{Name: "PG_GID", Value: strconv.FormatInt(gid, 10)},
+			{Name: "CHOWN_ALL", Value: strconv.FormatBool(chownAll)},
 		},
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: dataVolumeName, MountPath: layout.MountPath},
@@ -1452,7 +1462,7 @@ func postgresProbe(periodSeconds, failureThreshold int32) *corev1.Probe {
 // It only issues an Update when something actually differs, so reconciling
 // an already-converged cluster is a no-op and does not trigger spurious
 // pod rollouts.
-func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1.StatefulSet, replicas int32, labels map[string]string,
+func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1.StatefulSet, metaChanged bool, replicas int32, labels map[string]string,
 	containers []corev1.Container, initContainers []corev1.Container, volumes []corev1.Volume, podSecurity *corev1.PodSecurityContext,
 	retention *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy) error {
 	// Init containers are operator-owned (only the replication bootstrap).
@@ -1497,7 +1507,7 @@ func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1
 		changed = true
 	}
 
-	if !changed {
+	if !changed && !metaChanged {
 		return nil
 	}
 

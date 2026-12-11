@@ -308,7 +308,7 @@ var _ = Describe("Self-managed TLS", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			sts := getSTS()
-			Expect(sts.Spec.Template.Spec.Volumes[0].Secret.SecretName).To(Equal(name + "-server-cert"))
+			Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)[0].Secret.SecretName).To(Equal(name + "-server-cert"))
 			Expect(tlsCondition().Reason).To(Equal(ReasonWaitingForServer))
 
 			By("not rewriting anything on the next reconcile")
@@ -389,7 +389,7 @@ var _ = Describe("Self-managed TLS", func() {
 			c.Spec.TLS = nil
 			Expect(k8sClient.Update(ctx, c)).To(Succeed())
 			reconcile(r)
-			Expect(getSTS().Spec.Template.Spec.Volumes).To(BeEmpty())
+			Expect(withoutWritable(getSTS().Spec.Template.Spec.Volumes)).To(BeEmpty())
 			Expect(secretGone(name + "-ca")).To(BeTrue())
 			Expect(secretGone(name + "-server-cert")).To(BeTrue())
 		})

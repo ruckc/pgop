@@ -359,31 +359,39 @@ their entrypoint wraps `initdb` with `nss_wrapper`.
     [Restore](restores.md) into a new Cluster instead.
 
 Physical backups with pgop's Postgres+pgBackRest image need the default
-999:999. With another UID, use your own image that contains pgBackRest (see
-[Backups → Images](backups.md#images)).
+999:999. With another UID the physical Backup reports an unsupported image
+and the Cluster does not archive WAL; use your own image that contains
+pgBackRest instead (see [Backups → Images](backups.md#images)).
 
 ### Changing the UID and GID
 
 Changing `spec.podSecurity` on an existing Cluster changes the ownership of
 its data volume:
 
-1. The pods restart with the new identity and the `volume-permissions` init
-   container, which runs `chown -R` on the data volume before PostgreSQL
-   starts. The time this takes grows with the number of files.
-2. Once every pod has restarted, pgop records the new owner in the
-   StatefulSet annotation `pgop.ruck.io/data-owner`, and the pods restart a
-   second time without the init container (PostgreSQL 18; on 16 and 17 it
-   stays).
+1. pgop sets the StatefulSet annotation `pgop.ruck.io/data-owner` to
+   `unknown`. The pods restart with the new identity and the
+   `volume-permissions` init container, which changes the ownership of every
+   file on the data volume not owned by the new UID/GID before PostgreSQL
+   starts. The time this takes grows with the number of files. An
+   interrupted run (eviction, OOM) is completed on the next start.
+2. Once every pod has restarted and is ready, pgop records the new owner in
+   the annotation, and the pods restart a second time without the ownership
+   change (on PostgreSQL 18 also without the init container).
 
-Plan for two short restarts per pod. Removing `spec.podSecurity` is refused
-while it is not 999:999: set 999:999 first, wait for the change to roll out,
-then remove it.
+Plan for two short restarts per pod. A standby that never becomes ready keeps
+the rollout (and the root init container) from finishing. Reverting the
+change before it rolled out changes the ownership back the same way.
+Removing `spec.podSecurity` is refused while it is not 999:999: set 999:999
+first, wait for the change to roll out, then remove it.
 
-A Cluster with a non-default `podSecurity` created on a pre-existing data
-volume (see [Starting on a pre-existing volume](#starting-on-a-pre-existing-volume))
-gets the init container on its first start, since the volume may be owned by
-another UID. It is dropped the same way afterwards.
+Only the data volume is changed: tablespaces or a `pg_wal` on another volume
+(symbolic links are not followed) keep their ownership.
 
+A Cluster created on a pre-existing data volume (see
+[Starting on a pre-existing volume](#starting-on-a-pre-existing-volume)) gets
+the ownership change on its first start, since the volume may have been owned
+by another UID. This includes the root init container, which needs the
+`baseline` Pod Security level.
 
 ## Storage Retention
 

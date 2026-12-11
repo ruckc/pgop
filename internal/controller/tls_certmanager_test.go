@@ -232,7 +232,7 @@ var _ = Describe("cert-manager TLS", func() {
 				Expect(tlsCondition().Reason).To(Equal(ReasonWaitingForServer))
 				sts := &appsv1.StatefulSet{}
 				Expect(k8sClient.Get(ctx, key(name), sts)).To(Succeed())
-				Expect(sts.Spec.Template.Spec.Volumes[0].Secret.SecretName).To(Equal(name + "-server-tls"))
+				Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)[0].Secret.SecretName).To(Equal(name + "-server-tls"))
 				s := &corev1.Secret{}
 				Expect(k8sClient.Get(ctx, key(name+"-server-tls"), s)).To(Succeed())
 				Expect(isOwnedBy(s, getCluster())).To(BeTrue())
@@ -244,7 +244,7 @@ var _ = Describe("cert-manager TLS", func() {
 				Expect(k8sClient.Update(ctx, c)).To(Succeed())
 				reconcileOnce()
 				Expect(k8sClient.Get(ctx, key(name), sts)).To(Succeed())
-				Expect(sts.Spec.Template.Spec.Volumes[0].Secret.SecretName).To(Equal(name + "-server-cert"))
+				Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)[0].Secret.SecretName).To(Equal(name + "-server-cert"))
 				Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key(name+"-server"), newCertificateObject()))).To(BeTrue())
 				Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key(name+"-server-tls"), &corev1.Secret{}))).To(BeTrue())
 			})

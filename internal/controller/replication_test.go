@@ -564,7 +564,7 @@ var _ = Describe("Cluster replication", func() {
 
 		sts := getSTS()
 		Expect(sts.Spec.Template.Spec.InitContainers).To(BeEmpty())
-		Expect(sts.Spec.Template.Spec.Volumes).To(BeEmpty())
+		Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)).To(BeEmpty())
 		c := sts.Spec.Template.Spec.Containers[0]
 		Expect(c.Args).To(BeNil())
 		Expect(c.Lifecycle).To(Equal(operatorPasswordSyncLifecycle()))
