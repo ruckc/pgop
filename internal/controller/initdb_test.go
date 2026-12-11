@@ -69,6 +69,7 @@ var _ = Describe("initdbArgs", func() {
 		Entry("icu without locale", spec(postgresv1alpha1.LocaleProviderICU, "", ""), 18, "required for the icu provider"),
 		Entry("shell syntax in locale", spec(postgresv1alpha1.LocaleProviderLibc, "en;id", ""), 18, "contains characters"),
 		Entry("shell syntax in encoding", spec(postgresv1alpha1.LocaleProviderLibc, "", "$(id)"), 18, "contains characters"),
+		Entry("locale characters in encoding", spec(postgresv1alpha1.LocaleProviderLibc, "", "UTF.8"), 18, "encoding"),
 	)
 })
 

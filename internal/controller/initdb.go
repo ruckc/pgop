@@ -42,10 +42,14 @@ const (
 // builtinLocaleUnicodeFast is the builtin locale added in PostgreSQL 18.
 const builtinLocaleUnicodeFast = "PG_UNICODE_FAST"
 
-// initdbValuePattern is the character set the CRD allows for initdb locale
-// and encoding values. It is checked again here, because the values reach an
-// eval in the image's entrypoint and a Cluster can predate the CRD rule.
-var initdbValuePattern = regexp.MustCompile(`^[A-Za-z0-9_.@=-]+$`)
+// initdbLocalePattern and initdbEncodingPattern are the character sets the
+// CRD allows for spec.initdb.locale and spec.initdb.encoding. They are checked
+// again here, because the values reach an eval in the image's entrypoint and
+// a Cluster can predate the CRD rule.
+var (
+	initdbLocalePattern   = regexp.MustCompile(`^[A-Za-z0-9_.@=-]+$`)
+	initdbEncodingPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+)
 
 // initdbArgs returns the initdb arguments for spec.initdb, or "" when it is
 // unset. major is the Cluster's PostgreSQL major version.
@@ -53,10 +57,11 @@ func initdbArgs(spec *postgresv1alpha1.InitdbSpec, major int) (string, error) {
 	if spec == nil {
 		return "", nil
 	}
-	for field, v := range map[string]string{"locale": spec.Locale, "encoding": spec.Encoding} {
-		if v != "" && !initdbValuePattern.MatchString(v) {
-			return "", fmt.Errorf("spec.initdb.%s %q contains characters other than letters, digits and _.@=-", field, v)
-		}
+	if spec.Locale != "" && !initdbLocalePattern.MatchString(spec.Locale) {
+		return "", fmt.Errorf("spec.initdb.locale %q contains characters other than letters, digits and _.@=-", spec.Locale)
+	}
+	if spec.Encoding != "" && !initdbEncodingPattern.MatchString(spec.Encoding) {
+		return "", fmt.Errorf("spec.initdb.encoding %q contains characters other than letters, digits and _-", spec.Encoding)
 	}
 	if major < minMajorLocaleProvider {
 		return "", fmt.Errorf("spec.initdb requires PostgreSQL %d or later; the Cluster runs PostgreSQL %d",
