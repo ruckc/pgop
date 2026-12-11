@@ -450,7 +450,7 @@ var _ = Describe("Cluster TLS", func() {
 		reconcileOnce(newReconciler())
 
 		sts := getSTS()
-		Expect(sts.Spec.Template.Spec.Volumes).To(BeEmpty())
+		Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)).To(BeEmpty())
 		Expect(sts.Spec.Template.Spec.Containers[0].Args).To(BeEmpty())
 		Expect(hbaExists()).To(BeFalse())
 		Expect(tlsCondition()).To(BeNil())
@@ -469,7 +469,7 @@ var _ = Describe("Cluster TLS", func() {
 		reconcileOnce(r)
 
 		sts := getSTS()
-		Expect(sts.Spec.Template.Spec.Volumes).To(HaveLen(2))
+		Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)).To(HaveLen(2))
 		c := sts.Spec.Template.Spec.Containers[0]
 		Expect(c.Args).To(ContainElements("ssl=on", testHBAArg))
 		Expect(c.VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: tlsVolumeName, MountPath: tlsMountPath, ReadOnly: true}))
@@ -501,7 +501,7 @@ var _ = Describe("Cluster TLS", func() {
 		reconcileOnce(newReconciler())
 
 		sts := getSTS()
-		Expect(sts.Spec.Template.Spec.Volumes).To(HaveLen(1))
+		Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)).To(HaveLen(1))
 		Expect(sts.Spec.Template.Spec.Containers[0].Args).To(ContainElement("ssl=on"))
 		Expect(sts.Spec.Template.Spec.Containers[0].Args).NotTo(ContainElement(testHBAArg))
 		Expect(hbaExists()).To(BeFalse())
@@ -512,13 +512,13 @@ var _ = Describe("Cluster TLS", func() {
 		createCluster(nil)
 		r := newReconciler()
 		reconcileOnce(r)
-		Expect(getSTS().Spec.Template.Spec.Volumes).To(BeEmpty())
+		Expect(withoutWritable(getSTS().Spec.Template.Spec.Volumes)).To(BeEmpty())
 
 		By("enabling TLS")
 		setTLS(&postgresv1alpha1.ClusterTLSSpec{SecretName: name + "-tls"})
 		reconcileOnce(r)
 		sts := getSTS()
-		Expect(sts.Spec.Template.Spec.Volumes).To(HaveLen(2))
+		Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)).To(HaveLen(2))
 		Expect(sts.Spec.Template.Spec.Containers[0].Args).To(ContainElement("ssl=on"))
 		Expect(hbaExists()).To(BeTrue())
 
@@ -526,9 +526,9 @@ var _ = Describe("Cluster TLS", func() {
 		setTLS(nil)
 		reconcileOnce(r)
 		sts = getSTS()
-		Expect(sts.Spec.Template.Spec.Volumes).To(BeEmpty())
+		Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)).To(BeEmpty())
 		Expect(sts.Spec.Template.Spec.Containers[0].Args).To(BeEmpty())
-		Expect(sts.Spec.Template.Spec.Containers[0].VolumeMounts).To(HaveLen(1))
+		Expect(mountsWithoutWritable(sts.Spec.Template.Spec.Containers[0].VolumeMounts)).To(HaveLen(1))
 		Expect(hbaExists()).To(BeFalse())
 		Expect(tlsCondition()).To(BeNil())
 	})

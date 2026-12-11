@@ -320,6 +320,7 @@ const (
 	envAWSAccessKeyID     = "AWS_ACCESS_KEY_ID"
 	envAWSSecretAccessKey = "AWS_SECRET_ACCESS_KEY"
 	envPGDatabase         = "PGDATABASE"
+	envPGData             = "PGDATA"
 	envPGHost             = "PGHOST"
 	envPGPort             = "PGPORT"
 
@@ -363,4 +364,10 @@ const (
 	// "<restore-name>" or "<restore-name>/<restore-uid>". The operator
 	// removes it once that Restore finished.
 	AnnotationAllowRestore = "pgop.ruck.io/allow-restore"
+
+	// AnnotationDataOwner on the StatefulSet records the "uid:gid" that owns
+	// the data volume (spec.podSecurity once a change has rolled out). While
+	// it differs from spec.podSecurity the pods get the volume-permissions
+	// init container, which changes the ownership.
+	AnnotationDataOwner = "pgop.ruck.io/data-owner"
 )

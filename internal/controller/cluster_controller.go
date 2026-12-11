@@ -953,7 +953,10 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	// TLS (spec.tls) and the generated configuration file (spec.parameters):
 	// extra volumes, mounts and server args. All empty when neither is used,
 	// so StatefulSets of such Clusters are unchanged.
-	volumes, tlsMounts := postgresTLSVolumes(cluster)
+	volumes, writableMounts := postgresWritableVolumes()
+	container.VolumeMounts = append(container.VolumeMounts, writableMounts...)
+	tlsVolumes, tlsMounts := postgresTLSVolumes(cluster)
+	volumes = append(volumes, tlsVolumes...)
 	configVolumes, configMounts := postgresConfigVolumes(cluster)
 	volumes = append(volumes, configVolumes...)
 	container.VolumeMounts = append(container.VolumeMounts, tlsMounts...)
@@ -981,16 +984,32 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	if replication {
 		initContainers, volumes = applyReplicationTemplate(cluster, secret.Name, layout, &container, volumes)
 	}
-	if layout.NeedsVolumeFix() {
-		initContainers = append([]corev1.Container{
-			buildVolumePermissionsInitContainer(container.Image, layout, cluster.Spec.Resources),
+	owner := postgresOwner(postgresIDs(cluster))
+	withVolumePermissions := func(initContainers []corev1.Container, chownAll bool) []corev1.Container {
+		return append([]corev1.Container{
+			buildVolumePermissionsInitContainer(cluster, container.Image, layout, cluster.Spec.Resources, chownAll),
 		}, initContainers...)
 	}
-	containers := append([]corev1.Container{container}, sidecars...)
 
 	sts := &appsv1.StatefulSet{}
 	err = r.Get(ctx, types.NamespacedName{Name: stsName, Namespace: cluster.Namespace}, sts)
 	if err == nil {
+		// Record the data owner before the template changes (see
+		// recordedDataOwner); while it is not the desired owner, the pods
+		// change the ownership of the whole volume before PostgreSQL starts.
+		recorded := recordedDataOwner(sts, owner)
+		metaChanged := sts.Annotations[AnnotationDataOwner] != recorded
+		if metaChanged {
+			if sts.Annotations == nil {
+				sts.Annotations = map[string]string{}
+			}
+			sts.Annotations[AnnotationDataOwner] = recorded
+		}
+		migrating := recorded != owner
+		if layout.NeedsVolumeFix() || migrating {
+			initContainers = withVolumePermissions(initContainers, migrating)
+		}
+		containers := append([]corev1.Container{container}, sidecars...)
 		if backup == nil && len(sts.Spec.Template.Spec.Containers) > 0 {
 			r.keepPgopImage(cluster, backupState, sts.Spec.Template.Spec.Containers[0].Image, containers, initContainers)
 		}
@@ -998,8 +1017,18 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		if pausedForRestore(cluster) {
 			replicas = 0
 		}
-		return r.convergeStatefulSet(ctx, sts, replicas, labels, containers, initContainers,
-			volumes, desiredPVCRetentionPolicy(cluster))
+		if err := r.convergeStatefulSet(ctx, sts, metaChanged, replicas, labels, containers, initContainers,
+			volumes, postgresPodSecurityContext(cluster), desiredPVCRetentionPolicy(cluster)); err != nil {
+			return err
+		}
+		// Once every pod has run the ownership change, record the new owner:
+		// the next reconcile drops the change (and on PG >= 18 the init
+		// container) again.
+		if migrating && ownershipRolledOut(sts, owner) {
+			sts.Annotations[AnnotationDataOwner] = owner
+			return r.Update(ctx, sts)
+		}
+		return nil
 	}
 	if !apierrors.IsNotFound(err) {
 		return err
@@ -1009,9 +1038,25 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		replicas = 0
 	}
 
-	if err := r.detectExistingVolume(ctx, cluster); err != nil {
+	existingVolume, err := r.detectExistingVolume(ctx, cluster)
+	if err != nil {
 		return err
 	}
+	// A data volume left behind by an earlier StatefulSet may be owned by
+	// another UID/GID when spec.podSecurity is not the default: change its
+	// ownership on the first start. Volumes reused with the default identity
+	// are assumed to be 999-owned (pods before podSecurity always ran as
+	// 999:999), so such Clusters keep starting without a root container
+	// (restricted Pod Security).
+	dataOwnerAnnotation := owner
+	migrateVolume := existingVolume && owner != postgresOwner(defaultPostgresID, defaultPostgresID)
+	if migrateVolume {
+		dataOwnerAnnotation = dataOwnerUnknown
+	}
+	if layout.NeedsVolumeFix() || migrateVolume {
+		initContainers = withVolumePermissions(initContainers, migrateVolume)
+	}
+	containers := append([]corev1.Container{container}, sidecars...)
 
 	storageSize := cluster.Spec.Storage.Size
 	if storageSize == "" {
@@ -1020,9 +1065,10 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 
 	sts = &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      stsName,
-			Namespace: cluster.Namespace,
-			Labels:    labels,
+			Name:        stsName,
+			Namespace:   cluster.Namespace,
+			Labels:      labels,
+			Annotations: map[string]string{AnnotationDataOwner: dataOwnerAnnotation},
 		},
 		Spec: appsv1.StatefulSetSpec{
 			ServiceName:                          cluster.Name,
@@ -1039,7 +1085,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 					Labels: labels,
 				},
 				Spec: corev1.PodSpec{
-					SecurityContext: postgresPodSecurityContext(),
+					SecurityContext: postgresPodSecurityContext(cluster),
 					InitContainers:  initContainers,
 					Containers:      containers,
 					Volumes:         volumes,
@@ -1107,12 +1153,12 @@ func dataPVCName(cluster *postgresv1alpha1.Cluster) string {
 // StatefulSet exists the operator can no longer tell the two cases apart.
 // The postStart password-sync hook already handles the credential mismatch,
 // so this is informational only.
-func (r *ClusterReconciler) detectExistingVolume(ctx context.Context, cluster *postgresv1alpha1.Cluster) error {
+func (r *ClusterReconciler) detectExistingVolume(ctx context.Context, cluster *postgresv1alpha1.Cluster) (bool, error) {
 	pvcName := dataPVCName(cluster)
 	pvc := &corev1.PersistentVolumeClaim{}
 	err := r.Get(ctx, types.NamespacedName{Name: pvcName, Namespace: cluster.Namespace}, pvc)
 	if err != nil && !apierrors.IsNotFound(err) {
-		return err
+		return false, err
 	}
 
 	if apierrors.IsNotFound(err) {
@@ -1123,7 +1169,7 @@ func (r *ClusterReconciler) detectExistingVolume(ctx context.Context, cluster *p
 			Reason:             ReasonNewVolume,
 			Message:            fmt.Sprintf("StatefulSet created without a pre-existing data PVC; %s will be provisioned fresh", pvcName),
 		})
-		return nil
+		return false, nil
 	}
 
 	msg := fmt.Sprintf("Starting on pre-existing PersistentVolumeClaim %s; PostgreSQL will reuse its existing data", pvcName)
@@ -1138,51 +1184,156 @@ func (r *ClusterReconciler) detectExistingVolume(ctx context.Context, cluster *p
 	if r.Recorder != nil {
 		r.Recorder.Eventf(cluster, pvc, corev1.EventTypeWarning, ReasonPreExistingPVC, "CreateStatefulSet", "%s", msg)
 	}
-	return nil
+	return true, nil
+}
+
+// defaultPostgresID is the UID and GID of the postgres user in the official
+// Debian postgres image, used unless spec.podSecurity says otherwise.
+const defaultPostgresID int64 = 999
+
+// postgresIDs returns the UID and GID the PostgreSQL processes run as.
+func postgresIDs(cluster *postgresv1alpha1.Cluster) (uid, gid int64) {
+	uid, gid = defaultPostgresID, defaultPostgresID
+	if ps := cluster.Spec.PodSecurity; ps != nil {
+		if ps.RunAsUser > 0 {
+			uid = ps.RunAsUser
+		}
+		if ps.RunAsGroup > 0 {
+			gid = ps.RunAsGroup
+		}
+	}
+	return uid, gid
 }
 
 // postgresPodSecurityContext returns the pod-level SecurityContext applied to
 // every PostgreSQL StatefulSet pod.
-func postgresPodSecurityContext() *corev1.PodSecurityContext {
+func postgresPodSecurityContext(cluster *postgresv1alpha1.Cluster) *corev1.PodSecurityContext {
+	uid, gid := postgresIDs(cluster)
 	return &corev1.PodSecurityContext{
 		// runAsNonRoot is set on each long-running container instead of the
 		// pod, because the volume-permissions init container runs as root.
 		SeccompProfile: &corev1.SeccompProfile{
 			Type: corev1.SeccompProfileTypeRuntimeDefault,
 		},
-		RunAsUser:  func() *int64 { i := int64(999); return &i }(),
-		RunAsGroup: func() *int64 { i := int64(999); return &i }(),
-		FSGroup:    func() *int64 { i := int64(999); return &i }(),
+		RunAsUser:  &uid,
+		RunAsGroup: &gid,
+		FSGroup:    &gid,
 	}
 }
 
+// postgresOwner formats a UID and GID as "uid:gid".
+func postgresOwner(uid, gid int64) string {
+	return strconv.FormatInt(uid, 10) + ":" + strconv.FormatInt(gid, 10)
+}
+
+// templateOwner returns the "uid:gid" a StatefulSet's pod template runs as
+// (999:999 for templates without one).
+func templateOwner(sts *appsv1.StatefulSet) string {
+	uid, gid := defaultPostgresID, defaultPostgresID
+	if sc := sts.Spec.Template.Spec.SecurityContext; sc != nil {
+		if sc.RunAsUser != nil {
+			uid = *sc.RunAsUser
+		}
+		if sc.RunAsGroup != nil {
+			gid = *sc.RunAsGroup
+		}
+	}
+	return postgresOwner(uid, gid)
+}
+
+// dataOwnerUnknown is the AnnotationDataOwner value while the owner of the
+// data volume is not known: pods of the StatefulSet may run (or have run) as
+// different identities, or the volume predates the StatefulSet.
+const dataOwnerUnknown = "unknown"
+
+// recordedDataOwner returns the data owner to record on an existing
+// StatefulSet before its pod template is converged onto the desired owner:
+//   - its AnnotationDataOwner; for StatefulSets created before the
+//     annotation existed, the identity its pod template runs as (all their
+//     pods ran as it);
+//   - dataOwnerUnknown when the pod template is about to change identity:
+//     until every pod has restarted on the new template, pods of either
+//     identity may have touched the volume (also when a change is reverted
+//     before it rolled out).
+//
+// It is never derived from a template that already runs as the new identity
+// without an ownership change having rolled out, so the change cannot be
+// skipped.
+func recordedDataOwner(sts *appsv1.StatefulSet, desired string) string {
+	recorded := sts.Annotations[AnnotationDataOwner]
+	if recorded == "" {
+		recorded = templateOwner(sts)
+	}
+	if templateOwner(sts) != desired {
+		recorded = dataOwnerUnknown
+	}
+	return recorded
+}
+
+// ownershipRolledOut reports whether all pods of a StatefulSet run a template
+// that runs as owner and carries the volume-permissions init container, so
+// the data volume is now owned by owner.
+func ownershipRolledOut(sts *appsv1.StatefulSet, owner string) bool {
+	if templateOwner(sts) != owner || sts.Spec.Replicas == nil || *sts.Spec.Replicas == 0 {
+		return false
+	}
+	hasInit := false
+	for _, c := range sts.Spec.Template.Spec.InitContainers {
+		if c.Name == volumePermissionsContainerName {
+			hasInit = true
+		}
+	}
+	st := sts.Status
+	return hasInit && st.ObservedGeneration == sts.Generation && st.CurrentRevision == st.UpdateRevision &&
+		st.UpdatedReplicas == *sts.Spec.Replicas && st.ReadyReplicas == *sts.Spec.Replicas
+}
+
 // volumePermissionsContainerName is the name of the root init container that
-// fixes ownership of the data volume root on PG <= 17.
+// fixes the ownership of the data volume.
 const volumePermissionsContainerName = "volume-permissions"
 
-// volumePermissionsScript chowns the data mount root to the postgres user and
-// restricts it to 0700 (initdb requires 0700 or 0750). It is a no-op when the
-// directory is already owned by uid 999 (provisioners honouring fsGroup).
+// volumePermissionsScript makes the data volume usable by the postgres user:
+//   - with CHOWN_ALL=true (while the recorded data owner is not the desired
+//     one), it changes the ownership of every file on the volume that is not
+//     owned by the postgres user, without following symlinks. It checks
+//     every file, so an interrupted run is completed on the next start;
+//   - otherwise it chowns the mount root when it is not owned by the postgres
+//     UID (provisioners that ignore fsGroup, e.g. Kind local-path);
+//   - on PG <= 17, where the mount root is PGDATA, it restricts it to 0700
+//     (initdb requires 0700 or 0750).
 const volumePermissionsScript = `set -e
-if [ "$(stat -c %u "$DATA_DIR")" != "999" ]; then
-  chown 999:999 "$DATA_DIR"
+owner="$PG_UID:$PG_GID"
+if [ "$CHOWN_ALL" = true ]; then
+  echo "pgop: changing the ownership of $DATA_DIR to $owner"
+  find "$DATA_DIR" -xdev \( ! -user "$PG_UID" -o ! -group "$PG_GID" \) -exec chown -h "$owner" {} +
+elif [ "$(stat -c %u "$DATA_DIR")" != "$PG_UID" ]; then
+  chown "$owner" "$DATA_DIR"
 fi
-chmod 0700 "$DATA_DIR"`
+if [ "$DATA_DIR" = "$PGDATA" ]; then
+  chmod 0700 "$DATA_DIR"
+fi`
 
-// buildVolumePermissionsInitContainer builds the init container that makes the
-// data volume root usable by initdb on PG <= 17, where the PVC is mounted
-// directly at PGDATA. Provisioners that ignore fsGroup (e.g. Kind local-path)
-// hand out a root-owned directory which a non-root process cannot fix. It runs
-// as root with ALL capabilities dropped except CHOWN, FOWNER and DAC_OVERRIDE,
-// and mounts only the data volume.
-func buildVolumePermissionsInitContainer(image string, layout postgresLayout, resources corev1.ResourceRequirements) corev1.Container {
+// buildVolumePermissionsInitContainer builds the init container that fixes
+// the ownership of the data volume (see volumePermissionsScript); chownAll
+// changes the ownership of the whole volume. Non-root processes cannot do
+// this themselves. It runs as root with ALL capabilities dropped except
+// CHOWN, FOWNER and DAC_OVERRIDE, and mounts only the data volume.
+func buildVolumePermissionsInitContainer(cluster *postgresv1alpha1.Cluster, image string, layout postgresLayout,
+	resources corev1.ResourceRequirements, chownAll bool) corev1.Container {
 	root := int64(0)
 	f, t := false, true
+	uid, gid := postgresIDs(cluster)
 	return corev1.Container{
 		Name:    volumePermissionsContainerName,
 		Image:   image,
 		Command: []string{shBin, "-c", volumePermissionsScript},
-		Env:     []corev1.EnvVar{{Name: "DATA_DIR", Value: layout.MountPath}},
+		Env: []corev1.EnvVar{
+			{Name: "DATA_DIR", Value: layout.MountPath},
+			{Name: envPGData, Value: layout.PGDATA},
+			{Name: "PG_UID", Value: strconv.FormatInt(uid, 10)},
+			{Name: "PG_GID", Value: strconv.FormatInt(gid, 10)},
+			{Name: "CHOWN_ALL", Value: strconv.FormatBool(chownAll)},
+		},
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: dataVolumeName, MountPath: layout.MountPath},
 		},
@@ -1197,6 +1348,20 @@ func buildVolumePermissionsInitContainer(image string, layout postgresLayout, re
 				Add:  []corev1.Capability{"CHOWN", "FOWNER", "DAC_OVERRIDE"},
 			},
 		},
+	}
+}
+
+// postgresWritableVolumes are the emptyDir volumes that let the PostgreSQL
+// containers run with a read-only root filesystem: the Unix socket directory
+// (also shared with the pgbackrest sidecar) and /tmp (nss_wrapper files of
+// the image entrypoint when the UID has no passwd entry, pgBackRest locks).
+func postgresWritableVolumes() ([]corev1.Volume, []corev1.VolumeMount) {
+	return []corev1.Volume{
+		{Name: postgresSocketVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		{Name: postgresTmpVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+	}, []corev1.VolumeMount{
+		{Name: postgresSocketVolume, MountPath: postgresSocketDir},
+		{Name: postgresTmpVolume, MountPath: postgresTmpDir},
 	}
 }
 
@@ -1218,6 +1383,9 @@ func buildPostgresContainer(secret *corev1.Secret, image string, port int32, res
 		SecurityContext: &corev1.SecurityContext{
 			RunAsNonRoot:             func() *bool { b := true; return &b }(),
 			AllowPrivilegeEscalation: func() *bool { b := false; return &b }(),
+			// The socket directory and /tmp are emptyDir volumes
+			// (postgresWritableVolumes); PGDATA is on the data volume.
+			ReadOnlyRootFilesystem: func() *bool { b := true; return &b }(),
 			Capabilities: &corev1.Capabilities{
 				Drop: []corev1.Capability{"ALL"},
 			},
@@ -1249,7 +1417,7 @@ func buildPostgresContainer(secret *corev1.Secret, image string, port int32, res
 				// Pin PGDATA explicitly so the data directory
 				// does not depend on the image's own default,
 				// which differs between PG <=17 and PG >=18.
-				Name:  "PGDATA",
+				Name:  envPGData,
 				Value: layout.PGDATA,
 			},
 		},
@@ -1261,34 +1429,32 @@ func buildPostgresContainer(secret *corev1.Secret, image string, port int32, res
 		},
 		Lifecycle: operatorPasswordSyncLifecycle(),
 		Resources: resources,
-		ReadinessProbe: &corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{
-				Exec: &corev1.ExecAction{
-					Command: []string{"pg_isready", "-U", DefaultOperatorUsername},
-				},
+		// pg_isready through exec: under sandboxed runtimes (gVisor) and on
+		// busy nodes an exec probe can take seconds, so the timeouts are
+		// generous. The startup probe covers initdb and crash recovery
+		// (pg_isready fails while the server rejects connections), so the
+		// liveness probe never kills a server that is still starting; once
+		// started, liveness restarts it only after a minute of failures.
+		StartupProbe:   postgresProbe(5, 360),
+		ReadinessProbe: postgresProbe(10, 3),
+		LivenessProbe:  postgresProbe(10, 6),
+	}
+}
+
+// postgresProbe is a pg_isready exec probe with a 5s timeout. All fields are
+// set explicitly (also the API server defaults) so an unchanged StatefulSet
+// does not diff on every reconcile.
+func postgresProbe(periodSeconds, failureThreshold int32) *corev1.Probe {
+	return &corev1.Probe{
+		ProbeHandler: corev1.ProbeHandler{
+			Exec: &corev1.ExecAction{
+				Command: []string{"pg_isready", "-U", DefaultOperatorUsername},
 			},
-			InitialDelaySeconds: 5,
-			PeriodSeconds:       10,
-			// The API server defaults; set explicitly so an unchanged
-			// StatefulSet does not diff on every reconcile.
-			TimeoutSeconds:   1,
-			SuccessThreshold: 1,
-			FailureThreshold: 3,
 		},
-		LivenessProbe: &corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{
-				Exec: &corev1.ExecAction{
-					Command: []string{"pg_isready", "-U", DefaultOperatorUsername},
-				},
-			},
-			InitialDelaySeconds: 30,
-			PeriodSeconds:       10,
-			// The API server defaults; set explicitly so an unchanged
-			// StatefulSet does not diff on every reconcile.
-			TimeoutSeconds:   1,
-			SuccessThreshold: 1,
-			FailureThreshold: 3,
-		},
+		PeriodSeconds:    periodSeconds,
+		TimeoutSeconds:   5,
+		SuccessThreshold: 1,
+		FailureThreshold: failureThreshold,
 	}
 }
 
@@ -1300,8 +1466,8 @@ func buildPostgresContainer(secret *corev1.Secret, image string, port int32, res
 // It only issues an Update when something actually differs, so reconciling
 // an already-converged cluster is a no-op and does not trigger spurious
 // pod rollouts.
-func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1.StatefulSet, replicas int32, labels map[string]string,
-	containers []corev1.Container, initContainers []corev1.Container, volumes []corev1.Volume,
+func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1.StatefulSet, metaChanged bool, replicas int32, labels map[string]string,
+	containers []corev1.Container, initContainers []corev1.Container, volumes []corev1.Volume, podSecurity *corev1.PodSecurityContext,
 	retention *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy) error {
 	// Init containers are operator-owned (only the replication bootstrap).
 	// They are compared like the main container, so server-side defaults do
@@ -1334,8 +1500,8 @@ func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1
 		changed = true
 	}
 
-	if !apiequality.Semantic.DeepEqual(sts.Spec.Template.Spec.SecurityContext, postgresPodSecurityContext()) {
-		sts.Spec.Template.Spec.SecurityContext = postgresPodSecurityContext()
+	if !apiequality.Semantic.DeepEqual(sts.Spec.Template.Spec.SecurityContext, podSecurity) {
+		sts.Spec.Template.Spec.SecurityContext = podSecurity
 		changed = true
 	}
 
@@ -1345,7 +1511,7 @@ func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1
 		changed = true
 	}
 
-	if !changed {
+	if !changed && !metaChanged {
 		return nil
 	}
 
@@ -1426,6 +1592,10 @@ func convergeContainer(existing *corev1.Container, desired corev1.Container) boo
 	}
 	if !apiequality.Semantic.DeepEqual(existing.LivenessProbe, desired.LivenessProbe) {
 		existing.LivenessProbe = desired.LivenessProbe
+		changed = true
+	}
+	if !apiequality.Semantic.DeepEqual(existing.StartupProbe, desired.StartupProbe) {
+		existing.StartupProbe = desired.StartupProbe
 		changed = true
 	}
 	// Converge the lifecycle unconditionally so that changes to the

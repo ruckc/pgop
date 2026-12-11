@@ -433,7 +433,7 @@ echo "pgop: standby data directory ready"
 func bootstrapInitContainer(cluster *postgresv1alpha1.Cluster, secretName string, main corev1.Container, layout postgresLayout) corev1.Container {
 	env := []corev1.EnvVar{
 		podNameEnv(),
-		{Name: "PGDATA", Value: layout.PGDATA},
+		{Name: envPGData, Value: layout.PGDATA},
 		{Name: envPGHost, Value: clusterHost(cluster)},
 		{Name: envPGPort, Value: strconv.Itoa(int(clusterPort(cluster)))},
 		{Name: "PGUSER", Value: ReplicationUsername},

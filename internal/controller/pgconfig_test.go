@@ -356,7 +356,7 @@ var _ = Describe("Cluster parameters", func() {
 		reconcileOnce(r)
 
 		sts := getSTS()
-		Expect(sts.Spec.Template.Spec.Volumes).To(BeEmpty())
+		Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)).To(BeEmpty())
 		Expect(sts.Spec.Template.Spec.Containers[0].Args).To(BeEmpty())
 		_, err := getConfigMap()
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
@@ -379,8 +379,8 @@ var _ = Describe("Cluster parameters", func() {
 		c := sts.Spec.Template.Spec.Containers[0]
 		Expect(c.Args).To(Equal([]string{postgresBinary, "-c", "config_file=" + configFilePath}))
 		Expect(c.VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: configVolumeName, MountPath: configMountPath, ReadOnly: true}))
-		Expect(sts.Spec.Template.Spec.Volumes).To(HaveLen(1))
-		Expect(sts.Spec.Template.Spec.Volumes[0].ConfigMap.Name).To(Equal(name + "-config"))
+		Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)).To(HaveLen(1))
+		Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)[0].ConfigMap.Name).To(Equal(name + "-config"))
 
 		cond := condition()
 		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
@@ -415,8 +415,8 @@ var _ = Describe("Cluster parameters", func() {
 		reconcileOnce(r)
 		sts := getSTS()
 		Expect(sts.Spec.Template.Spec.Containers[0].Args).To(BeEmpty())
-		Expect(sts.Spec.Template.Spec.Volumes).To(BeEmpty())
-		Expect(sts.Spec.Template.Spec.Containers[0].VolumeMounts).To(HaveLen(1))
+		Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)).To(BeEmpty())
+		Expect(mountsWithoutWritable(sts.Spec.Template.Spec.Containers[0].VolumeMounts)).To(HaveLen(1))
 		_, err = getConfigMap()
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
 		Expect(condition()).To(BeNil())
@@ -594,7 +594,7 @@ var _ = Describe("Cluster parameters", func() {
 		sts := getSTS()
 		Expect(sts.Spec.Template.Spec.Containers[0].Args).To(ContainElements(
 			"config_file="+configFilePath, testSSLOn, "hba_file=/etc/pgop/hba/pg_hba.conf"))
-		Expect(sts.Spec.Template.Spec.Volumes).To(HaveLen(3))
-		Expect(sts.Spec.Template.Spec.Containers[0].VolumeMounts).To(HaveLen(4))
+		Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)).To(HaveLen(3))
+		Expect(mountsWithoutWritable(sts.Spec.Template.Spec.Containers[0].VolumeMounts)).To(HaveLen(4))
 	})
 })

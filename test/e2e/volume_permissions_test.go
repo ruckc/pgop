@@ -30,8 +30,9 @@ import (
 	"github.com/ruckc/pgop/test/utils"
 )
 
-// RegisterVolumePermissionsTests adds the PG<=17 volume ownership specs
-// (issue #65) into the caller's Describe/Context block, which must have
+// RegisterVolumePermissionsTests adds the volume ownership specs (PG<=17 on
+// a root-owned volume, issue #65; spec.podSecurity and a UID change; the
+// read-only root filesystem) into the caller's Describe/Context block, which must have
 // deployed the controller into `namespace`. Kind's default local-path
 // provisioner ignores fsGroup and hands out a root-owned directory.
 func RegisterVolumePermissionsTests() {
@@ -67,6 +68,94 @@ func RegisterVolumePermissionsTests() {
 			for name := range versions {
 				_, _ = kubectl("delete", "cluster", name, "--ignore-not-found", "--wait=false")
 			}
+		})
+
+		waitReady := func(name string) {
+			Eventually(func(g Gomega) {
+				out, err := kubectl("get", "cluster", name, "-o", "jsonpath={.status.ready}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(out).To(Equal("true"))
+			}).Should(Succeed())
+		}
+		psql := func(name, sql string) (string, error) {
+			return kubectl("exec", name+"-0", "-c", "postgresql", "--",
+				"psql", "-X", "-U", "pgop_operator", "-d", "postgres", "-tAc", sql)
+		}
+
+		It("runs an Alpine Cluster as 70:70 with a read-only root filesystem", func() {
+			const name = "podsec-alpine"
+			DeferCleanup(func() { _, _ = kubectl("delete", "cluster", name, "--ignore-not-found", "--wait=false") })
+			Expect(apply(fmt.Sprintf(`
+apiVersion: pgop.ruck.io/v1alpha1
+kind: Cluster
+metadata:
+  name: %s
+spec:
+  image: postgres:18-alpine
+  podSecurity:
+    runAsUser: 70
+    runAsGroup: 70
+  storage:
+    retainPolicy: Delete
+`, name))).To(Succeed())
+			waitReady(name)
+
+			out, err := psql(name, "SELECT 1")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(Equal("1"))
+			out, err = kubectl("exec", name+"-0", "-c", "postgresql", "--", "stat", "-c", "%u:%g", "/var/lib/postgresql/18/docker")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(Equal("70:70"))
+			_, err = kubectl("exec", name+"-0", "-c", "postgresql", "--", "touch", "/etc/pgop-rofs-check")
+			Expect(err).To(HaveOccurred(), "the root filesystem must be read-only")
+		})
+
+		It("changes the UID/GID of an existing Cluster and keeps its data", func() {
+			const name = "podsec-uid"
+			DeferCleanup(func() { _, _ = kubectl("delete", "cluster", name, "--ignore-not-found", "--wait=false") })
+			Expect(apply(fmt.Sprintf(`
+apiVersion: pgop.ruck.io/v1alpha1
+kind: Cluster
+metadata:
+  name: %s
+spec:
+  image: postgres:18
+  storage:
+    retainPolicy: Delete
+`, name))).To(Succeed())
+			waitReady(name)
+			_, err := psql(name, "CREATE TABLE uid_check(v text); INSERT INTO uid_check VALUES ('kept')")
+			Expect(err).NotTo(HaveOccurred())
+
+			_, err = kubectl("patch", "cluster", name, "--type=merge",
+				"-p", `{"spec":{"podSecurity":{"runAsUser":10999,"runAsGroup":10999}}}`)
+			Expect(err).NotTo(HaveOccurred())
+
+			Eventually(func(g Gomega) {
+				out, err := kubectl("exec", name+"-0", "-c", "postgresql", "--", "id", "-u")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(out).To(Equal("10999"))
+				out, err = psql(name, "SELECT v FROM uid_check")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(out).To(Equal("kept"))
+			}).Should(Succeed())
+			waitReady(name)
+			out, err := kubectl("exec", name+"-0", "-c", "postgresql", "--", "stat", "-c", "%u:%g", "/var/lib/postgresql/18/docker")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(Equal("10999:10999"))
+
+			// Once the ownership change has rolled out, the root init
+			// container is dropped again.
+			Eventually(func(g Gomega) {
+				out, err := kubectl("get", "statefulset", name, "-o",
+					"jsonpath={.metadata.annotations.pgop\\.ruck\\.io/data-owner} {.spec.template.spec.initContainers[*].name}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(out).To(Equal("10999:10999"))
+			}).Should(Succeed())
+			waitReady(name)
+			out, err = psql(name, "SELECT v FROM uid_check")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(Equal("kept"))
 		})
 
 		for name, image := range versions {
