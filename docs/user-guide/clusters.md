@@ -587,6 +587,21 @@ takes effect when the data directory is first created:
   chosen provider or locale are reported in the `Available` condition, and
   no StatefulSet is created. `locale` and `encoding` accept only letters,
   digits and `_.@=-`.
+- **The builtin provider also sets the C library locale.** With `builtin`,
+  pgop also passes `--locale=C` (for `C`) or `--locale=C.UTF-8`, so
+  `LC_COLLATE` and `LC_CTYPE` don't come from the image's `LANG`.
+  PostgreSQL still uses `LC_CTYPE` in a few places, such as the full-text
+  search parser.
+- **Mistakes need a new Cluster.** The libc and ICU locales aren't checked
+  against what the image provides. If initdb rejects the settings (for
+  example `libc` with `de_DE.UTF-8` on an image that only has `en_US`, or a
+  locale and encoding that don't match), the pod crash-loops, and the error
+  is only in its logs. Because `spec.initdb` is immutable, delete the
+  Cluster and create it again with corrected settings. initdb leaves no
+  data behind when it fails, so the same name and PVC can be reused.
+- **Not reported in status.** pgop doesn't read back the provider the data
+  actually has. On a reused volume or after a physical restore, check with
+  `SELECT datlocprovider, datlocale, datctype FROM pg_database`.
 
 ### Changing the provider of an existing Cluster
 
