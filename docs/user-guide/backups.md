@@ -71,7 +71,7 @@ spec:
   physical:
     fullSchedule: "0 2 * * 0"          # default: Sundays 02:00
     incrementalSchedule: "0 2 * * 1-6" # default: the other days
-    # image: ghcr.io/ruckc/pgop-pgbackrest:2.59.3   # default
+    # image: ghcr.io/ruckc/pgop-pgbackrest:2.60.1   # default
     # archivePushQueueMax: 4Gi       # default: a quarter of the Cluster's storage size
     # postgresImageIncludesPgbackrest: true   # only for a custom Cluster image, see Images
   retention:
@@ -248,6 +248,15 @@ kubectl create job my-cluster-backup-full-now --from=cronjob/my-cluster-backup-f
 Keep `disabled: true` with write-only credentials (e.g. object lock); expiry
 needs delete permission.
 
+!!! warning "Bad page checksums stop expiry"
+    Since pgBackRest 2.60, expiry refuses to remove the oldest retained
+    backup if it contains a page with an invalid checksum. Retention then
+    stops and the repository keeps growing. The backup itself only logged a
+    warning when it was taken. When the backup Job's log shows checksum
+    errors, find the cause (storage or memory faults), take a new full
+    backup, and expire the damaged one by hand from the pgbackrest sidecar
+    with `pgbackrest expire --set=<label> --no-checksum-page-error`.
+
 ### Repository path
 
 Without `prefix`, the repository is `/<namespace>/<cluster>/<backup>` in the
@@ -305,17 +314,17 @@ version on both ends of its protocol:
 
 | Image | Used by |
 |-------|---------|
-| `ghcr.io/ruckc/pgop-pgbackrest:2.59.3` | backup and restore Jobs (`spec.physical.image`) |
-| `ghcr.io/ruckc/pgop-postgres:<major>-2.59.3` (16, 17, 18) | Clusters with physical backups |
+| `ghcr.io/ruckc/pgop-pgbackrest:2.60.1` | backup and restore Jobs (`spec.physical.image`) |
+| `ghcr.io/ruckc/pgop-postgres:<major>-2.60.1` (16, 17, 18) | Clusters with physical backups |
 
 They are published for `linux/amd64` (and `linux/arm64` when the repository
 variable `ENABLE_ARM64` is `true`) with provenance, an
 SBOM and a build attestation. The base images are pinned by digest
 (Dependabot bumps them, e.g. for a new PostgreSQL minor release) and the
 images are rebuilt weekly for package updates. Each publish also writes an
-immutable tag with the date, e.g. `ghcr.io/ruckc/pgop-postgres:18-2.59.3-20261012`.
+immutable tag with the date, e.g. `ghcr.io/ruckc/pgop-postgres:18-2.60.1-20261215`.
 
-The operator uses the moving tag `<major>-2.59.3` (pull policy
+The operator uses the moving tag `<major>-2.60.1` (pull policy
 `IfNotPresent`): a node keeps the build it pulled first, so after a rebuild
 pods on different nodes can run different builds (PostgreSQL minor releases
 of the same major, which streaming replication supports) until their nodes
@@ -348,12 +357,12 @@ follows the latest minor release of the major.
 pgop never swaps back on its own: when the Backup is deleted, pgop's image
 stays (see above).
 
-Any other image must contain pgBackRest **2.59.3** at `/usr/bin/pgbackrest`,
+Any other image must contain pgBackRest **2.60.1** at `/usr/bin/pgbackrest`,
 with the `postgres` user as UID 999, and the Backup must declare it with
 `physical.postgresImageIncludesPgbackrest: true`, for example:
 
 ```dockerfile
-FROM ghcr.io/ruckc/pgop-pgbackrest:2.59.3 AS pgbackrest
+FROM ghcr.io/ruckc/pgop-pgbackrest:2.60.1 AS pgbackrest
 FROM my-registry/postgis:18
 COPY --from=pgbackrest /usr/bin/pgbackrest /usr/bin/pgbackrest
 # plus pgBackRest's runtime libraries, see images/pgbackrest/Dockerfile

@@ -1,5 +1,7 @@
 # Image URL to use all building/pushing image targets
 IMG ?= controller:latest
+# Dockerfile stage: release (distroless, default) or e2e (adds a shell for coverage collection).
+DOCKER_TARGET ?= release
 
 # Pin tool downloads to the Go version declared in go.mod so tools are built
 # with the same toolchain as the project (avoids version mismatch with golangci-lint).
@@ -95,7 +97,7 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 
 .PHONY: docker-build-e2e
 docker-build-e2e: ## Build docker image with the manager for e2e tests (with coverage).
-	$(CONTAINER_TOOL) build --build-arg GO_BUILD_FLAGS="-cover" -t ${IMG} .
+	$(CONTAINER_TOOL) build --target e2e --build-arg GO_BUILD_FLAGS="-cover" -t ${IMG} .
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests with coverage.
@@ -133,8 +135,8 @@ run: manifests generate fmt vet ## Run a controller from your host.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
 # More info: https://docs.docker.com/develop/develop-images/build_enhancements/
 .PHONY: docker-build
-docker-build: ## Build docker image with the manager.
-	$(CONTAINER_TOOL) build --build-arg GO_BUILD_FLAGS="${GO_BUILD_FLAGS}" -t ${IMG} .
+docker-build: ## Build docker image with the manager (DOCKER_TARGET=e2e adds a shell for e2e coverage).
+	$(CONTAINER_TOOL) build --target $(DOCKER_TARGET) --build-arg GO_BUILD_FLAGS="${GO_BUILD_FLAGS}" -t ${IMG} .
 
 # pgBackRest images (images/pgbackrest/Dockerfile): the Job image and the
 # Postgres+pgBackRest image of PG_MAJOR, built from one pinned pgBackRest.
@@ -228,7 +230,7 @@ ENVTEST_K8S_VERSION ?= $(shell v='$(call gomodver,k8s.io/api)'; \
   [ -n "$$v" ] || { echo "Set ENVTEST_K8S_VERSION manually (k8s.io/api replace has no tag)" >&2; exit 1; }; \
   printf '%s\n' "$$v" | sed -E 's/^v?[0-9]+\.([0-9]+).*/1.\1/')
 
-GOLANGCI_LINT_VERSION ?= v2.15.0
+GOLANGCI_LINT_VERSION ?= v2.16.0
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
 $(KUSTOMIZE): $(LOCALBIN)

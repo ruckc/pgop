@@ -55,7 +55,7 @@ func TestE2E(t *testing.T) {
 
 var _ = BeforeSuite(func() {
 	By("building the manager image")
-	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage), "GO_BUILD_FLAGS=-cover")
+	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage), "GO_BUILD_FLAGS=-cover", "DOCKER_TARGET=e2e")
 	_, err := utils.Run(cmd)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the manager image")
 

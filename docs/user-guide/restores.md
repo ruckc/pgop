@@ -295,6 +295,9 @@ Kubernetes cluster:
   is not supported (use a logical backup to copy data between Clusters).
 - The restore and the WAL replay need the repository to be reachable from
   both the Job and the Cluster pod.
+- Since pgBackRest 2.60 a restore fails when a restored file has an invalid
+  page checksum, leaving an incomplete data directory (`RestoreInterrupted`).
+  Restore an older backup instead.
 
 ## Spec Reference
 
