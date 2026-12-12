@@ -26,12 +26,12 @@ FROM postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8b
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
 
-ARG PGBACKREST_VERSION=2.59.3
-ARG PGBACKREST_SHA256=b2a95535a68e326a0f316c2d8d3243bc30092cf1ce9de9be5d142e204d2d4263
+ARG PGBACKREST_VERSION=2.60.1
+ARG PGBACKREST_SHA256=9a8aaf770e5e57c18426d5c2fa34e749db1ecb2d56979bf064550d5493a2df55
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl gcc meson ninja-build pkg-config \
+      ca-certificates curl gcc meson ninja-build pkg-config python3-yaml \
       libbz2-dev liblz4-dev libpq-dev libssh2-1-dev libssl-dev libxml2-dev libyaml-dev libzstd-dev zlib1g-dev \
  && rm -rf /var/lib/apt/lists/*
 
@@ -50,7 +50,7 @@ RUN curl -fsSL -o pgbackrest.tar.gz \
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS pgbackrest
 
-ARG PGBACKREST_VERSION=2.59.3
+ARG PGBACKREST_VERSION=2.60.1
 LABEL org.opencontainers.image.title="pgop-pgbackrest" \
       org.opencontainers.image.description="pgBackRest ${PGBACKREST_VERSION} for pgop backup and restore Jobs" \
       org.opencontainers.image.source="https://github.com/ruckc/pgop" \
@@ -75,7 +75,7 @@ CMD ["pgbackrest", "version"]
 
 FROM postgres-base-${PG_MAJOR} AS postgres
 
-ARG PGBACKREST_VERSION=2.59.3
+ARG PGBACKREST_VERSION=2.60.1
 LABEL org.opencontainers.image.title="pgop-postgres" \
       org.opencontainers.image.description="Official postgres image with pgBackRest ${PGBACKREST_VERSION}, for pgop Clusters with physical backups" \
       org.opencontainers.image.source="https://github.com/ruckc/pgop" \
