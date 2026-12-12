@@ -58,6 +58,7 @@ LABEL org.opencontainers.image.title="pgop-pgbackrest" \
       org.opencontainers.image.version="${PGBACKREST_VERSION}"
 
 RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends \
       ca-certificates libbz2-1.0 liblz4-1 libpq5 libssh2-1t64 libssl3t64 libxml2 libzstd1 zlib1g \
  && rm -rf /var/lib/apt/lists/* \
@@ -81,10 +82,17 @@ LABEL org.opencontainers.image.title="pgop-postgres" \
       org.opencontainers.image.source="https://github.com/ruckc/pgop" \
       org.opencontainers.image.licenses="PostgreSQL AND MIT"
 
-RUN apt-get update \
+# Debian security updates the base image does not have yet. The PostgreSQL
+# packages stay at the base image's version (held), and gosu is removed:
+# the entrypoint only uses it when started as root, which pgop never does
+# (spec.podSecurity.runAsUser is at least 1), and it is built with an old Go.
+RUN apt-mark hold $(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'postgresql*' 'libpq*' | awk '$1 == "ii" {print $2}') >/dev/null \
+ && apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends \
       ca-certificates libbz2-1.0 liblz4-1 libpq5 libssh2-1t64 libssl3t64 libxml2 libzstd1 zlib1g \
  && rm -rf /var/lib/apt/lists/* \
+ && rm -f /usr/local/bin/gosu \
  && install -d -o postgres -g postgres -m 0750 /etc/pgbackrest /var/log/pgbackrest /var/spool/pgbackrest /tmp/pgbackrest
 
 COPY --from=builder /out/usr/bin/pgbackrest /usr/bin/pgbackrest
