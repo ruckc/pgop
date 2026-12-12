@@ -67,8 +67,8 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/go-build
-          key: ${{ runner.os }}-go-build-${{ hashFiles('**/go.sum') }}
-          restore-keys: ${{ runner.os }}-go-build-
+          key: ${{ runner.os }}-${{ runner.arch }}-go-build-v2-enzarb-${{ hashFiles('**/go.sum') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-go-build-v2-enzarb-
 
       - name: Run tests
         run: |
@@ -114,8 +114,8 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/go-build
-          key: ${{ runner.os }}-go-build-${{ hashFiles('**/go.sum') }}
-          restore-keys: ${{ runner.os }}-go-build-
+          key: ${{ runner.os }}-${{ runner.arch }}-go-build-v2-enzarb-${{ hashFiles('**/go.sum') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-go-build-v2-enzarb-
 
       # TestExtensionFixturesIntegration skips unless the pgop_evs/pgop_evt
       # fixture extensions are installed. Extension files are read at
@@ -187,10 +187,8 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/go-build
-          key: ${{ runner.os }}-go-build-e2e-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-build-e2e-
-            ${{ runner.os }}-go-build-
+          key: ${{ runner.os }}-${{ runner.arch }}-go-build-v2-e2e-${{ hashFiles('**/go.sum') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-go-build-v2-e2e-
 
       - name: Install kind
         run: |
