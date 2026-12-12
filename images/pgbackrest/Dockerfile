@@ -26,13 +26,13 @@ FROM postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8b
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
 
-ARG PGBACKREST_VERSION=2.59.3
-ARG PGBACKREST_SHA256=b2a95535a68e326a0f316c2d8d3243bc30092cf1ce9de9be5d142e204d2d4263
+ARG PGBACKREST_VERSION=2.60.1
+ARG PGBACKREST_SHA256=9a8aaf770e5e57c18426d5c2fa34e749db1ecb2d56979bf064550d5493a2df55
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl gcc meson ninja-build pkg-config \
-      libbz2-dev liblz4-dev libpq-dev libssh2-1-dev libssl-dev libxml2-dev libyaml-dev libzstd-dev zlib1g-dev \
+      ca-certificates curl gcc meson ninja-build pkg-config python3-yaml \
+      libbz2-dev liblz4-dev libpq-dev libssh2-1-dev libssl-dev libxml2-dev libzstd-dev zlib1g-dev \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -50,7 +50,7 @@ RUN curl -fsSL -o pgbackrest.tar.gz \
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS pgbackrest
 
-ARG PGBACKREST_VERSION=2.59.3
+ARG PGBACKREST_VERSION=2.60.1
 LABEL org.opencontainers.image.title="pgop-pgbackrest" \
       org.opencontainers.image.description="pgBackRest ${PGBACKREST_VERSION} for pgop backup and restore Jobs" \
       org.opencontainers.image.source="https://github.com/ruckc/pgop" \
@@ -58,8 +58,9 @@ LABEL org.opencontainers.image.title="pgop-pgbackrest" \
       org.opencontainers.image.version="${PGBACKREST_VERSION}"
 
 RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends \
-      ca-certificates libbz2-1.0 liblz4-1 libpq5 libssh2-1t64 libssl3t64 libxml2 libyaml-0-2 libzstd1 zlib1g \
+      ca-certificates libbz2-1.0 liblz4-1 libpq5 libssh2-1t64 libssl3t64 libxml2 libzstd1 zlib1g \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 999 postgres \
  && useradd -u 999 -g 999 -d /var/lib/pgbackrest -m -s /usr/sbin/nologin postgres \
@@ -75,16 +76,23 @@ CMD ["pgbackrest", "version"]
 
 FROM postgres-base-${PG_MAJOR} AS postgres
 
-ARG PGBACKREST_VERSION=2.59.3
+ARG PGBACKREST_VERSION=2.60.1
 LABEL org.opencontainers.image.title="pgop-postgres" \
       org.opencontainers.image.description="Official postgres image with pgBackRest ${PGBACKREST_VERSION}, for pgop Clusters with physical backups" \
       org.opencontainers.image.source="https://github.com/ruckc/pgop" \
       org.opencontainers.image.licenses="PostgreSQL AND MIT"
 
-RUN apt-get update \
+# Debian security updates the base image does not have yet. The PostgreSQL
+# packages stay at the base image's version (held), and gosu is removed:
+# the entrypoint only uses it when started as root, which pgop never does
+# (spec.podSecurity.runAsUser is at least 1), and it is built with an old Go.
+RUN apt-mark hold $(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'postgresql*' 'libpq*' | awk '$1 == "ii" {print $2}') >/dev/null \
+ && apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends \
-      ca-certificates libbz2-1.0 liblz4-1 libpq5 libssh2-1t64 libssl3t64 libxml2 libyaml-0-2 libzstd1 zlib1g \
+      ca-certificates libbz2-1.0 liblz4-1 libpq5 libssh2-1t64 libssl3t64 libxml2 libzstd1 zlib1g \
  && rm -rf /var/lib/apt/lists/* \
+ && rm -f /usr/local/bin/gosu \
  && install -d -o postgres -g postgres -m 0750 /etc/pgbackrest /var/log/pgbackrest /var/spool/pgbackrest /tmp/pgbackrest
 
 COPY --from=builder /out/usr/bin/pgbackrest /usr/bin/pgbackrest

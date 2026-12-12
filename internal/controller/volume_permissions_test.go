@@ -36,7 +36,7 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 	const ClusterNamespace = "default"
 	ctx := context.Background()
 
-	reconcileCluster := func(image string) (*ClusterReconciler, types.NamespacedName, *postgresv1alpha1.Cluster) {
+	reconcileCluster := func(image string) (*ClusterReconciler, types.NamespacedName) {
 		name := fmt.Sprintf("test-volperm-%d", time.Now().UnixNano())
 		cluster := &postgresv1alpha1.Cluster{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ClusterNamespace},
@@ -52,12 +52,12 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 		nn := types.NamespacedName{Name: name, Namespace: ClusterNamespace}
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
 		Expect(err).NotTo(HaveOccurred())
-		return r, nn, cluster
+		return r, nn
 	}
 
 	for _, image := range []string{"postgres:16", "postgres:17"} {
 		It("adds a minimal-capability root init container for "+image, func() {
-			_, nn, _ := reconcileCluster(image)
+			_, nn := reconcileCluster(image)
 			sts := &appsv1.StatefulSet{}
 			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
 			spec := sts.Spec.Template.Spec
@@ -84,14 +84,14 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 	}
 
 	It("does not add the init container for PG18", func() {
-		_, nn, _ := reconcileCluster("postgres:18")
+		_, nn := reconcileCluster("postgres:18")
 		sts := &appsv1.StatefulSet{}
 		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
 		Expect(sts.Spec.Template.Spec.InitContainers).To(BeEmpty())
 	})
 
 	It("backfills the init container on an existing StatefulSet and then is a no-op", func() {
-		r, nn, _ := reconcileCluster("postgres:16")
+		r, nn := reconcileCluster("postgres:16")
 		sts := &appsv1.StatefulSet{}
 		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
 		sts.Spec.Template.Spec.InitContainers = nil

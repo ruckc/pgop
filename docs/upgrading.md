@@ -125,7 +125,32 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
-## Unreleased: read-only root filesystem, probes, configurable UID/GID
+## Unreleased: pgBackRest 2.60.1, distroless operator image
+
+- **Clusters with physical backups restart once.** The operator moves to
+  pgBackRest 2.60.1 (from 2.59.3). It now uses the
+  `pgop-postgres:<major>-2.60.1` image and runs the Jobs with
+  `pgop-pgbackrest:2.60.1`. pgBackRest requires the same version on both
+  ends of its protocol. Until a Cluster's pod has restarted on the new
+  image, a backup Job that talks to its 2.59.3 sidecar fails, and the next
+  scheduled backup succeeds. Repositories are compatible in both
+  directions, so nothing needs migrating. Clusters without physical backups
+  are not restarted.
+- **Backups with bad page checksums can't be restored.** With pgBackRest
+  2.60, a restore fails when a restored file has an invalid page checksum.
+  Backups, and the expiry pgop runs after each backup, still only warn. See
+  [Backups → Retention](user-guide/backups.md#retention).
+- **Custom images** (`spec.physical.image`, or a Cluster image with
+  `postgresImageIncludesPgbackrest`) must contain pgBackRest 2.60.1.
+- **`pgop-postgres` no longer contains `gosu`**, so the image can't be
+  started as root outside pgop (for example `docker run` without `-u`).
+  Start it with `-u 999:999`. pgop always runs it as a non-root user.
+- **The operator image is distroless** (`gcr.io/distroless/static-debian13`,
+  non-root) instead of `debian:stable-slim`. It has no shell, so
+  `kubectl exec` into the operator pod no longer works. Use
+  `kubectl debug` with an ephemeral container instead.
+
+## v1.1.0: read-only root filesystem, probes, configurable UID/GID
 
 - **Every Cluster's pods restart once on this upgrade.** The PostgreSQL
   container (and the pgbackrest sidecar) now run with a read-only root

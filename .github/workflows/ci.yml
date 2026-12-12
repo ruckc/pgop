@@ -34,20 +34,20 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v7.0.1
 
       - name: Setup Go
-        uses: actions/setup-go@v6.4.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Run linter
-        uses: golangci/golangci-lint-action@v9.2.1
+        uses: golangci/golangci-lint-action@v9.3.0
         with:
           # Keep in step with GOLANGCI_LINT_VERSION in the Makefile, so CI
           # and `make lint` agree; "latest" broke CI when v2.16.0 shipped.
-          version: v2.15.0
+          version: v2.16.0
 
   test:
     name: Unit Tests
@@ -55,20 +55,20 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v7.0.1
 
       - name: Setup Go
-        uses: actions/setup-go@v6.4.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Cache Go build cache
-        uses: actions/cache@v5.0.5
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/go-build
-          key: ${{ runner.os }}-go-build-${{ hashFiles('**/go.sum') }}
-          restore-keys: ${{ runner.os }}-go-build-
+          key: ${{ runner.os }}-${{ runner.arch }}-go-build-v2-enzarb-${{ hashFiles('**/go.sum') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-go-build-v2-enzarb-
 
       - name: Run tests
         run: |
@@ -102,20 +102,20 @@ jobs:
       PGOP_TEST_PGPASSWORD: pw
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v7.0.1
 
       - name: Setup Go
-        uses: actions/setup-go@v6.4.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Cache Go build cache
-        uses: actions/cache@v5.0.5
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/go-build
-          key: ${{ runner.os }}-go-build-${{ hashFiles('**/go.sum') }}
-          restore-keys: ${{ runner.os }}-go-build-
+          key: ${{ runner.os }}-${{ runner.arch }}-go-build-v2-enzarb-${{ hashFiles('**/go.sum') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-go-build-v2-enzarb-
 
       # TestExtensionFixturesIntegration skips unless the pgop_evs/pgop_evt
       # fixture extensions are installed. Extension files are read at
@@ -154,13 +154,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4.1.0
+        uses: docker/setup-buildx-action@v4.4.1
 
       - name: Build image (no push)
-        uses: docker/build-push-action@v7.2.0
+        uses: docker/build-push-action@v7.4.0
         with:
           context: .
           push: false
@@ -175,22 +175,20 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v7.0.1
 
       - name: Setup Go
-        uses: actions/setup-go@v6.4.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Cache Go build cache
-        uses: actions/cache@v5.0.5
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/go-build
-          key: ${{ runner.os }}-go-build-e2e-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-build-e2e-
-            ${{ runner.os }}-go-build-
+          key: ${{ runner.os }}-${{ runner.arch }}-go-build-v2-e2e-${{ hashFiles('**/go.sum') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-go-build-v2-e2e-
 
       - name: Install kind
         run: |
@@ -210,7 +208,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v7.0.1
 
       - name: Fail on merge-conflict markers
         run: |
@@ -225,10 +223,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v7.0.1
 
       - name: Setup Helm
-        uses: azure/setup-helm@v5.0.0
+        uses: azure/setup-helm@v5.1.0
         with:
           version: v4.3.3
 
@@ -255,7 +253,7 @@ jobs:
       staging_tag: ${{ steps.commit.outputs.staging_tag }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           token: ${{ secrets.RELEASE_TOKEN || github.token }}
@@ -345,26 +343,26 @@ jobs:
       packages: write
     steps:
       - name: Checkout release branch
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.prepare-release.outputs.branch }}
 
       - name: Set up QEMU
         if: vars.ENABLE_ARM64 == 'true'
-        uses: docker/setup-qemu-action@v4.1.0
+        uses: docker/setup-qemu-action@v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4.1.0
+        uses: docker/setup-buildx-action@v4.4.1
 
       - name: Log in to registry
-        uses: docker/login-action@v4.2.0
+        uses: docker/login-action@v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push staging image
-        uses: docker/build-push-action@v7.2.0
+        uses: docker/build-push-action@v7.4.0
         with:
           context: .
           platforms: ${{ vars.ENABLE_ARM64 == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
@@ -374,7 +372,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Setup Helm
-        uses: azure/setup-helm@v5.0.0
+        uses: azure/setup-helm@v5.1.0
         with:
           version: v4.3.3
 
@@ -382,7 +380,7 @@ jobs:
         run: helm package charts/pgop
 
       - name: Upload Helm chart artifact
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: helm-chart
           path: "*.tgz"
@@ -415,7 +413,7 @@ jobs:
       BRANCH: ${{ needs.prepare-release.outputs.branch }}
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v7.0.1
         with:
           ref: refs/tags/${{ needs.prepare-release.outputs.version }}
           fetch-depth: 0
@@ -423,17 +421,17 @@ jobs:
 
       # enzarb runners do not ship helm (GitHub-hosted runners do).
       - name: Setup Helm
-        uses: azure/setup-helm@v5.0.0
+        uses: azure/setup-helm@v5.1.0
         with:
           version: v4.3.3
 
       - name: Download Helm chart artifact
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8.0.2
         with:
           name: helm-chart
 
       - name: Log in to registry
-        uses: docker/login-action@v4.2.0
+        uses: docker/login-action@v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -517,12 +515,12 @@ jobs:
       url: ${{ steps.deploy-pages.outputs.page_url }}
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@v7.0.1
         with:
           ref: refs/tags/${{ needs.prepare-release.outputs.version }}
 
       - name: Setup Python
-        uses: actions/setup-python@v6.2.0
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
 
@@ -542,4 +540,4 @@ jobs:
 
       - name: Deploy to GitHub Pages
         id: deploy-pages
-        uses: actions/deploy-pages@v5.0.0
+        uses: actions/deploy-pages@v5.0.1

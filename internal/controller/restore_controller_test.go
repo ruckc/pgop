@@ -56,7 +56,7 @@ var _ = Describe("Restore Controller", func() {
 
 	// newBackupRun creates a Backup + BackupRun pair and sets the run's artifact
 	// location on status. Returns the BackupRun name.
-	newBackupRun := func(name string, withLocation bool) string {
+	newBackupRun := func(name string) string {
 		backupName := "backup-" + name
 		backup := &postgresv1alpha1.Backup{
 			ObjectMeta: metav1.ObjectMeta{Name: backupName, Namespace: RestoreNamespace},
@@ -83,10 +83,8 @@ var _ = Describe("Restore Controller", func() {
 			},
 		}
 		Expect(k8sClient.Create(ctx, run)).To(Succeed())
-		if withLocation {
-			run.Status.Location = "s3://my-bucket/backup/20260101T020000.dump"
-			Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
-		}
+		run.Status.Location = "s3://my-bucket/backup/20260101T020000.dump"
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
 		return runName
 	}
 
@@ -110,7 +108,7 @@ var _ = Describe("Restore Controller", func() {
 	}
 
 	It("should create a logical restore Job and mark the Restore Running", func() {
-		runName := newBackupRun(suffix, true)
+		runName := newBackupRun(suffix)
 		clusterName := "cluster-" + suffix
 		dbName := "db-" + suffix
 		newCluster(clusterName)
@@ -157,7 +155,7 @@ var _ = Describe("Restore Controller", func() {
 	})
 
 	It("should restore into the Database's effective PostgreSQL name", func() {
-		runName := newBackupRun(suffix, true)
+		runName := newBackupRun(suffix)
 		clusterName := "cluster-" + suffix
 		newCluster(clusterName)
 		db := &postgresv1alpha1.Database{
@@ -191,7 +189,7 @@ var _ = Describe("Restore Controller", func() {
 	})
 
 	It("should fail a logical restore that omits databaseRef", func() {
-		runName := newBackupRun(suffix, true)
+		runName := newBackupRun(suffix)
 		clusterName := "cluster-" + suffix
 		newCluster(clusterName)
 
@@ -259,12 +257,12 @@ var _ = Describe("Restore Controller", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: RestoreNamespace}, c)).To(Succeed())
 		return c
 	}
-	annotate := func(clusterName, key, value string) {
+	allowRestore := func(clusterName, value string) {
 		c := getCluster(clusterName)
 		if c.Annotations == nil {
 			c.Annotations = map[string]string{}
 		}
-		c.Annotations[key] = value
+		c.Annotations[AnnotationAllowRestore] = value
 		Expect(k8sClient.Update(ctx, c)).To(Succeed())
 	}
 	newPhysicalRestore := func(name, clusterName, runName string, targetTime *metav1.Time) (*postgresv1alpha1.Restore, reconcile.Request) {
@@ -308,7 +306,7 @@ var _ = Describe("Restore Controller", func() {
 		Expect(getCluster(clusterName).Annotations).NotTo(HaveKey(AnnotationRestoreInProgress))
 
 		By("stopping the Cluster once confirmed")
-		annotate(clusterName, AnnotationAllowRestore, restore.Name)
+		allowRestore(clusterName, restore.Name)
 		reconcileRestore(req, restore)
 		Expect(getCluster(clusterName).Annotations).To(HaveKeyWithValue(AnnotationRestoreInProgress, restore.Name))
 		Expect(restore.Status.Phase).To(Equal(postgresv1alpha1.RestorePhaseRunning))
@@ -383,7 +381,7 @@ var _ = Describe("Restore Controller", func() {
 		Expect(k8sClient.Delete(ctx, restore)).To(Succeed())
 		reconcileRestore(req, restore)
 		again, req2 := newPhysicalRestore("restore-"+suffix, clusterName, runName, nil)
-		annotate(clusterName, AnnotationAllowRestore, again.Name)
+		allowRestore(clusterName, again.Name)
 		reconcileRestore(req2, again)
 		Expect(again.Status.Phase).To(Equal(postgresv1alpha1.RestorePhasePending))
 		Expect(again.Status.Conditions[0].Message).To(ContainSubstring("only the UID form confirms a new one"))
@@ -393,7 +391,7 @@ var _ = Describe("Restore Controller", func() {
 		edited.Spec.TargetTime = &metav1.Time{Time: time.Now()}
 		Expect(k8sClient.Update(ctx, edited)).To(MatchError(ContainSubstring("spec is immutable")))
 		Expect(getCluster(clusterName).Annotations).NotTo(HaveKey(AnnotationRestoreInProgress))
-		annotate(clusterName, AnnotationAllowRestore, again.Name+"/"+string(again.UID))
+		allowRestore(clusterName, again.Name+"/"+string(again.UID))
 		reconcileRestore(req2, again)
 		Expect(getCluster(clusterName).Annotations).To(HaveKeyWithValue(AnnotationRestoreInProgress, again.Name))
 	})
@@ -401,7 +399,7 @@ var _ = Describe("Restore Controller", func() {
 	It("should keep the Cluster stopped when a Restore is deleted while its Job runs", func() {
 		clusterName, runName := physicalFixture(1)
 		restore, req := newPhysicalRestore("restore-"+suffix, clusterName, runName, nil)
-		annotate(clusterName, AnnotationAllowRestore, restore.Name)
+		allowRestore(clusterName, restore.Name)
 		job := runToJob(req, restore)
 
 		Expect(k8sClient.Delete(ctx, restore)).To(Succeed())
@@ -440,7 +438,7 @@ var _ = Describe("Restore Controller", func() {
 
 		By("a new confirmed Restore that succeeds clears the interruption")
 		next, req2 := newPhysicalRestore("restore2-"+suffix, clusterName, runName, nil)
-		annotate(clusterName, AnnotationAllowRestore, next.Name+"/"+string(next.UID))
+		allowRestore(clusterName, next.Name+"/"+string(next.UID))
 		job2 := runToJob(req2, next)
 		job2.Status.Succeeded = 1
 		Expect(k8sClient.Status().Update(ctx, job2)).To(Succeed())
@@ -452,7 +450,7 @@ var _ = Describe("Restore Controller", func() {
 	It("should start the Cluster again when a Restore is deleted before its Job ran", func() {
 		clusterName, runName := physicalFixture(0)
 		restore, req := newPhysicalRestore("restore-"+suffix, clusterName, runName, nil)
-		annotate(clusterName, AnnotationAllowRestore, restore.Name)
+		allowRestore(clusterName, restore.Name)
 		reconcileRestore(req, restore)
 		Expect(getCluster(clusterName).Annotations).To(HaveKey(AnnotationRestoreInProgress))
 		Expect(k8sClient.Delete(ctx, restore)).To(Succeed())
@@ -466,7 +464,7 @@ var _ = Describe("Restore Controller", func() {
 		clusterName, runName := physicalFixture(2)
 		target := metav1.NewTime(time.Unix(1767240000, 0).UTC())
 		restore, req := newPhysicalRestore("restore-"+suffix, clusterName, runName, &target)
-		annotate(clusterName, AnnotationAllowRestore, restore.Name)
+		allowRestore(clusterName, restore.Name)
 		job := runToJob(req, restore)
 		Expect(job.Spec.Template.Spec.Containers[0].Command).To(ContainElement("--target=2026-01-01 04:00:00+00"))
 
@@ -506,7 +504,7 @@ var _ = Describe("Restore Controller", func() {
 		}
 		Expect(k8sClient.Create(ctx, old)).To(Succeed())
 		restore, req := newPhysicalRestore("restore-"+suffix, clusterName, runName, nil)
-		annotate(clusterName, AnnotationAllowRestore, restore.Name)
+		allowRestore(clusterName, restore.Name)
 		reconcileRestore(req, restore)
 		reconcileRestore(req, restore)
 		Expect(restore.Status.JobName).To(BeEmpty())
@@ -516,7 +514,7 @@ var _ = Describe("Restore Controller", func() {
 	It("should never start the Cluster while a Job of the Restore exists, even without a recorded Job name", func() {
 		clusterName, runName := physicalFixture(1)
 		restore, req := newPhysicalRestore("restore-"+suffix, clusterName, runName, nil)
-		annotate(clusterName, AnnotationAllowRestore, restore.Name)
+		allowRestore(clusterName, restore.Name)
 		reconcileRestore(req, restore) // stop the Cluster
 		Expect(restore.Status.JobName).To(BeEmpty())
 
@@ -545,7 +543,7 @@ var _ = Describe("Restore Controller", func() {
 	It("should release the Cluster when a Restore is deleted in CreatingJob and no Job exists", func() {
 		clusterName, runName := physicalFixture(1)
 		restore, req := newPhysicalRestore("restore-"+suffix, clusterName, runName, nil)
-		annotate(clusterName, AnnotationAllowRestore, restore.Name)
+		allowRestore(clusterName, restore.Name)
 		reconcileRestore(req, restore) // stop the Cluster
 		reconcileRestore(req, restore) // record the Job name
 		Expect(restore.Status.Conditions[0].Reason).To(Equal(reasonCreatingJob))
@@ -564,7 +562,7 @@ var _ = Describe("Restore Controller", func() {
 	It("should keep the Cluster stopped when a Restore is deleted in CreatingJob and its Job exists", func() {
 		clusterName, runName := physicalFixture(1)
 		restore, req := newPhysicalRestore("restore-"+suffix, clusterName, runName, nil)
-		annotate(clusterName, AnnotationAllowRestore, restore.Name)
+		allowRestore(clusterName, restore.Name)
 		reconcileRestore(req, restore) // stop the Cluster
 		reconcileRestore(req, restore) // record the Job name
 		Expect(restore.Status.Conditions[0].Reason).To(Equal(reasonCreatingJob))
@@ -586,7 +584,7 @@ var _ = Describe("Restore Controller", func() {
 	It("should release the Cluster when the target cannot be resolved in CreatingJob and no Job exists", func() {
 		clusterName, runName := physicalFixture(1)
 		restore, req := newPhysicalRestore("restore-"+suffix, clusterName, runName, nil)
-		annotate(clusterName, AnnotationAllowRestore, restore.Name)
+		allowRestore(clusterName, restore.Name)
 		reconcileRestore(req, restore) // stop the Cluster
 		reconcileRestore(req, restore) // record the Job name
 		run := &postgresv1alpha1.BackupRun{}
@@ -603,7 +601,7 @@ var _ = Describe("Restore Controller", func() {
 	It("should remove the finalizer of a Restore whose Cluster is gone", func() {
 		clusterName, runName := physicalFixture(1)
 		restore, req := newPhysicalRestore("restore-"+suffix, clusterName, runName, nil)
-		annotate(clusterName, AnnotationAllowRestore, restore.Name)
+		allowRestore(clusterName, restore.Name)
 		job := runToJob(req, restore)
 		job.Status.Succeeded = 1
 		Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
@@ -635,7 +633,7 @@ var _ = Describe("Restore Controller", func() {
 				restoreCluster += suffix
 			}
 			restore, req := newPhysicalRestore("restore-"+suffix, restoreCluster, runName, nil)
-			annotate(restoreCluster, AnnotationAllowRestore, restore.Name)
+			allowRestore(restoreCluster, restore.Name)
 			reconcileRestore(req, restore)
 			Expect(restore.Status.Phase).To(Equal(postgresv1alpha1.RestorePhaseFailed))
 			Expect(restore.Status.Conditions[0].Message).To(ContainSubstring(msg))
@@ -654,7 +652,7 @@ var _ = Describe("Restore Controller", func() {
 	)
 
 	It("should mark the Restore Succeeded when its Job succeeds", func() {
-		runName := newBackupRun(suffix, true)
+		runName := newBackupRun(suffix)
 		clusterName := "cluster-" + suffix
 		dbName := "db-" + suffix
 		newCluster(clusterName)

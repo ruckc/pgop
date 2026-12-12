@@ -36,7 +36,10 @@ import (
 	postgresv1alpha1 "github.com/ruckc/pgop/api/v1alpha1"
 )
 
-const testClusterIssuer = "ClusterIssuer"
+const (
+	testClusterIssuer = "ClusterIssuer"
+	testIssuerName    = "my-ca"
+)
 
 // certificateCRD is a minimal stand-in for cert-manager's Certificate CRD.
 func certificateCRD() *apiextensionsv1.CustomResourceDefinition {
@@ -64,7 +67,7 @@ var _ = Describe("cert-manager TLS", func() {
 		return &postgresv1alpha1.Cluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "ns"},
 			Spec: postgresv1alpha1.ClusterSpec{TLS: &postgresv1alpha1.ClusterTLSSpec{
-				IssuerRef: &postgresv1alpha1.CertManagerIssuerReference{Name: "my-ca"},
+				IssuerRef: &postgresv1alpha1.CertManagerIssuerReference{Name: testIssuerName},
 			}},
 		}
 	}
@@ -78,7 +81,7 @@ var _ = Describe("cert-manager TLS", func() {
 		}
 		Expect(spec["dnsNames"]).To(Equal(dnsNames))
 		Expect(spec["usages"]).To(ContainElement("server auth"))
-		Expect(spec["issuerRef"]).To(Equal(map[string]any{"name": "my-ca", "kind": "Issuer", "group": certManagerGroup}))
+		Expect(spec["issuerRef"]).To(Equal(map[string]any{"name": testIssuerName, "kind": "Issuer", "group": certManagerGroup}))
 
 		c := cluster()
 		c.Spec.TLS.IssuerRef.Kind = testClusterIssuer
@@ -135,19 +138,19 @@ var _ = Describe("cert-manager TLS", func() {
 			Expect(err).NotTo(HaveOccurred())
 			return true
 		}
-		issuer := func(n string) *postgresv1alpha1.ClusterTLSSpec {
-			return &postgresv1alpha1.ClusterTLSSpec{IssuerRef: &postgresv1alpha1.CertManagerIssuerReference{Name: n}}
+		issuer := func() *postgresv1alpha1.ClusterTLSSpec {
+			return &postgresv1alpha1.ClusterTLSSpec{IssuerRef: &postgresv1alpha1.CertManagerIssuerReference{Name: testIssuerName}}
 		}
 
 		It("defaults the issuer kind and group", func() {
-			createCluster(issuer("my-ca"))
+			createCluster(issuer())
 			ref := getCluster().Spec.TLS.IssuerRef
 			Expect(ref.Kind).To(Equal(issuerKindIssuer))
 			Expect(ref.Group).To(Equal(certManagerGroup))
 		})
 
 		It("reports CertManagerUnavailable when cert-manager is not installed", func() {
-			createCluster(issuer("my-ca"))
+			createCluster(issuer())
 			r := &ClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
 			res, err := r.Reconcile(ctx, reconcileRequest(getCluster()))
 			Expect(err).NotTo(HaveOccurred())
@@ -182,7 +185,7 @@ var _ = Describe("cert-manager TLS", func() {
 			}
 
 			It("creates an owned Certificate, waits for it, then mounts the Secret cert-manager writes", func() {
-				createCluster(issuer("my-ca"))
+				createCluster(issuer())
 				r := &ClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
 				reconcileOnce := func() {
 					_, err := r.Reconcile(ctx, reconcileRequest(getCluster()))
@@ -257,7 +260,7 @@ var _ = Describe("cert-manager TLS", func() {
 				Expect(k8sClient.Create(ctx, cert)).To(Succeed())
 				DeferCleanup(func() { _ = k8sClient.Delete(ctx, cert) })
 
-				createCluster(issuer("my-ca"))
+				createCluster(issuer())
 				r := &ClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
 				_, err := r.Reconcile(ctx, reconcileRequest(getCluster()))
 				Expect(err).NotTo(HaveOccurred())
