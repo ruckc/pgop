@@ -136,13 +136,15 @@ Keep them if you use them, or delete them as well.
   scheduled backup succeeds. Repositories are compatible in both
   directions, so nothing needs migrating. Clusters without physical backups
   are not restarted.
-- **Bad page checksums now stop restores and expiry.** With pgBackRest 2.60,
-  a restore fails when a restored file has an invalid page checksum, and
-  expiry refuses to remove the oldest retained backup if it contains such a
-  page. Retention then stops and the repository keeps growing. Backups still
-  only warn. See [Backups → Retention](user-guide/backups.md#retention).
+- **Backups with bad page checksums can't be restored.** With pgBackRest
+  2.60, a restore fails when a restored file has an invalid page checksum.
+  Backups, and the expiry pgop runs after each backup, still only warn. See
+  [Backups → Retention](user-guide/backups.md#retention).
 - **Custom images** (`spec.physical.image`, or a Cluster image with
   `postgresImageIncludesPgbackrest`) must contain pgBackRest 2.60.1.
+- **`pgop-postgres` no longer contains `gosu`**, so the image can't be
+  started as root outside pgop (for example `docker run` without `-u`).
+  Start it with `-u 999:999`. pgop always runs it as a non-root user.
 - **The operator image is distroless** (`gcr.io/distroless/static-debian13`,
   non-root) instead of `debian:stable-slim`. It has no shell, so
   `kubectl exec` into the operator pod no longer works. Use

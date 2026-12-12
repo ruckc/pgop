@@ -248,14 +248,21 @@ kubectl create job my-cluster-backup-full-now --from=cronjob/my-cluster-backup-f
 Keep `disabled: true` with write-only credentials (e.g. object lock); expiry
 needs delete permission.
 
-!!! warning "Bad page checksums stop expiry"
-    Since pgBackRest 2.60, expiry refuses to remove the oldest retained
-    backup if it contains a page with an invalid checksum. Retention then
-    stops and the repository keeps growing. The backup itself only logged a
-    warning when it was taken. When the backup Job's log shows checksum
-    errors, find the cause (storage or memory faults), take a new full
-    backup, and expire the damaged one by hand from the pgbackrest sidecar
-    with `pgbackrest expire --set=<label> --no-checksum-page-error`.
+!!! warning "Backups with bad page checksums can't be restored"
+    pgBackRest only warns when a backup reads a page with an invalid
+    checksum, and pgop's expiry (run at the end of each backup) only warns
+    too. Since pgBackRest 2.60, though, a restore from such a backup fails.
+    Once a damaged backup becomes the oldest retained one, the backups
+    before it are still expired, and the damaged one remains. When a backup
+    Job's log shows `invalid page checksum`:
+
+    1. find the cause (storage or memory faults);
+    2. take a new full backup;
+    3. expire the damaged backup by hand from the pgbackrest sidecar with
+       `pgbackrest expire --set=<label>`. This also expires the differential
+       and incremental backups that depend on it, and pgBackRest warns when
+       the label is the latest backup, because point-in-time recovery from
+       it is then lost.
 
 ### Repository path
 
