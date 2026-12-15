@@ -494,9 +494,9 @@ spec:
           objects: [mood]
           privileges: [USAGE]
         - role: directory_sync
-          kind: table
-          objects: [users]
-          columns: [id, login]         # only these columns, not the whole table
+          kind: column                 # some columns, not the whole table
+          objects: [users]             # the tables
+          columns: [id, login]
           privileges: [SELECT]
 ```
 
@@ -530,9 +530,9 @@ spec:
 
 ### Granting on columns
 
-`columns` limits an entry of kind `table` to some columns of the tables it
-names (`GRANT SELECT (id, login) ON app.users TO ...`). The grantee can read
-`SELECT id, login FROM app.users`, but not `SELECT *` or any other column.
+An entry of kind `column` grants on the `columns` of the tables named in
+`objects` (`GRANT SELECT (id, login) ON app.users TO ...`). The grantee can run
+`SELECT id, login FROM app.users`, but not `SELECT *`, nor read any other column.
 
 - The privileges are the ones PostgreSQL has on columns: `SELECT`, `INSERT`,
   `UPDATE` and `REFERENCES` (not `ALL`). Name the tables (`"*"` is not
@@ -540,28 +540,20 @@ names (`GRANT SELECT (id, login) ON app.users TO ...`). The grantee can read
   different columns on different tables, or different privileges per column,
   use several entries; entries for the same role and column add up.
 - **A column grant only adds access.** It does not hide columns from a role
-  that can read the whole table some other way: another entry without
-  `columns`, a `"*"` entry, default privileges, a grant to `PUBLIC`, a role it
+  that can read the whole table some other way: an entry of kind `table`,
+  default privileges, a grant to `PUBLIC`, a role it
   is a member of, or a `GRANT` made by hand. Columns limit what is read, not
   which rows: for that, use a view or row-level security.
 - Every named table must have every column. A missing one is reported with
   reason `ObjectNotFound` and retried; the other columns are granted on. System
   columns (`ctid`, ...) count as missing.
-- Changing an entry from the whole table to some columns grants the columns
-  before it revokes the table, so the grantee keeps reading the columns that
-  remain.
-- To grant on the whole table, leave `columns` out. An empty list is rejected
-  by the API server. A null (for example a blank value from a template) makes
-  the Database `Available=False` and no object grant of that Database changes
-  until it is fixed; pgop never reads it as the whole table.
-
-!!! warning "`columns` needs the CRD and the operator of the release that added it"
-    An older CRD drops the field (kubectl reports an unknown field, other
-    tools may only warn) and an older operator ignores it: either way the
-    entry becomes a grant on the **whole table**. Upgrade the CRDs and the
-    operator before you use `columns`, and remove the entries that use it
-    before you go back to an older release. See the
-    [upgrade notes](../upgrading.md).
+- Changing an entry from kind `table` to kind `column` grants the columns before
+  it revokes the table, so the grantee keeps reading the columns that remain.
+- `columns` is required for kind `column`, and not accepted for other kinds. An
+  entry whose list got lost (a blank value from a template, for example) is
+  rejected; it never becomes a grant on the whole table.
+- `status.objectGrants` counts the tables of kind `column` entries under kind
+  `table`.
 
 ### Which objects pgop grants on
 
@@ -637,13 +629,14 @@ role is fine: it runs as that role.
   dropped object is forgotten; a new object created under the same name is
   another object, with an entry of its own.
 - `status.managedColumnGrants` records the same **per column and grantee** for
-  entries with `columns`. A column is followed by its number in the table: after
+  entries of kind `column`. A column is followed by its number in the table: after
   a rename the privileges pgop added to it are revoked, unless the entry names
   the new name too.
 - In PostgreSQL, `REVOKE SELECT ON t` also takes `SELECT` on every column of `t`
   from the role. When pgop revokes a privilege on a table it puts the column
-  privileges the role held there back in the same transaction, whoever granted
-  them.
+  privileges the role held there back in the same transaction, along with what
+  the role passed on from them. Passing a column privilege on therefore does
+  not hold up revoking the whole table.
 - The two ledgers together hold at most 4096 entries (one per object, or
   column, and grantee) and about 512 KiB. A change that would exceed either grants nothing new
   (`TooManyGrants`); revokes still run. For large schemas, grant to one

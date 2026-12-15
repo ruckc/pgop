@@ -601,33 +601,30 @@ spec:
                         properties:
                           columns:
                             description: |-
-                              columns limits the grant to these columns of the tables named in
-                              objects (GRANT SELECT (id, login) ON ...), by their name as stored in
-                              PostgreSQL (case-sensitive, without quotes). Only for kind table, with
-                              named objects (not "*") and the privileges SELECT, INSERT, UPDATE and
-                              REFERENCES. Every named table must have every column: a missing one is
-                              reported (reason ObjectNotFound) and retried. Without columns the
-                              grant is on the whole table. A column grant only adds access: it does
-                              not narrow what the role can already read or write through the whole
-                              table, PUBLIC or another role. An empty list is rejected, and a null
-                              (a blank value in a template) is refused by the operator: neither is
-                              read as the whole table.
+                              columns are the columns to grant on, for kind column (required there,
+                              not allowed for other kinds): GRANT SELECT (id, login) ON each table
+                              named in objects. They are written as stored in PostgreSQL
+                              (case-sensitive, without quotes). Every named table must have every
+                              column: a missing one is reported (reason ObjectNotFound) and retried.
+                              A column grant only adds access: it does not narrow what the role can
+                              already read or write through the whole table, PUBLIC or another role.
                             items:
                               maxLength: 63
                               minLength: 1
                               type: string
                             maxItems: 64
                             minItems: 1
-                            nullable: true
                             type: array
                             x-kubernetes-list-type: set
                           kind:
                             description: |-
                               kind is the kind of object: table (also views, materialized views and
-                              foreign tables), sequence, function (also aggregates), procedure or
+                              foreign tables), column (the columns listed in columns, of the tables
+                              named in objects), sequence, function (also aggregates), procedure or
                               type (also domains, enums and ranges).
                             enum:
                             - table
+                            - column
                             - sequence
                             - function
                             - procedure
@@ -654,7 +651,8 @@ spec:
                             description: |-
                               privileges lists the privileges to grant. Tables: SELECT, INSERT,
                               UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN (PostgreSQL 17
-                              and later) or ALL (all of these but MAINTAIN). Sequences: USAGE,
+                              and later) or ALL (all of these but MAINTAIN). Columns: SELECT,
+                              INSERT, UPDATE, REFERENCES. Sequences: USAGE,
                               SELECT, UPDATE or ALL. Functions and procedures: EXECUTE (or ALL).
                               Types: USAGE (or ALL).
                             items:
@@ -726,18 +724,21 @@ spec:
                         - message: type privileges are USAGE or ALL
                           rule: self.kind != 'type' || self.privileges.all(p, p in
                             ['USAGE', 'ALL'])
-                        - message: columns only apply to kind table
-                          rule: '!has(self.columns) || self.kind == ''table'''
+                        - message: kind column needs columns (for the whole table
+                            use kind table)
+                          rule: self.kind != 'column' || has(self.columns)
+                        - message: columns only apply to kind column
+                          rule: '!has(self.columns) || self.kind == ''column'''
                         - message: column privileges are SELECT, INSERT, UPDATE or
                             REFERENCES
-                          rule: '!has(self.columns) || self.privileges.all(p, p in
-                            [''SELECT'', ''INSERT'', ''UPDATE'', ''REFERENCES''])'
+                          rule: self.kind != 'column' || self.privileges.all(p, p
+                            in ['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'])
                         - message: 'columns need named tables: "*" cannot be used
                             in objects'
-                          rule: '!has(self.columns) || !self.objects.exists(o, o ==
-                            ''*'')'
-                        - message: 'columns are named one by one: leave columns out
-                            to grant on the whole table'
+                          rule: self.kind != 'column' || !self.objects.exists(o, o
+                            == '*')
+                        - message: 'columns are named one by one: use kind table to
+                            grant on the whole table'
                           rule: '!has(self.columns) || !self.columns.exists(c, c ==
                             ''*'')'
                       maxItems: 32
@@ -1249,6 +1250,7 @@ spec:
                       description: kind is the kind of object.
                       enum:
                       - table
+                      - column
                       - sequence
                       - function
                       - procedure
@@ -1376,6 +1378,7 @@ spec:
                       description: kind is the kind of object.
                       enum:
                       - table
+                      - column
                       - sequence
                       - function
                       - procedure

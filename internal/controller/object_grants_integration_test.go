@@ -514,7 +514,11 @@ func ogITColumns(it *ogIT) {
 	const odd = `we"ird) ON x; --`
 	it.as(ogOwner, `CREATE TABLE app.users (id int, login text, secret text, `+pqIdent(odd)+` int)`)
 	cols := func(columns []string, privileges ...string) postgresv1alpha1.ObjectGrantSpec {
-		return postgresv1alpha1.ObjectGrantSpec{Role: ogApp, Kind: postgresv1alpha1.ObjectGrantTable, Objects: []string{cgtTable},
+		kind := postgresv1alpha1.ObjectGrantColumn
+		if columns == nil {
+			kind = postgresv1alpha1.ObjectGrantTable
+		}
+		return postgresv1alpha1.ObjectGrantSpec{Role: ogApp, Kind: kind, Objects: []string{cgtTable},
 			Columns: columns, Privileges: privileges}
 	}
 	sel := postgres.PrivilegeSelect
@@ -582,7 +586,7 @@ func ogITColumns(it *ogIT) {
 	it.as(ogApp, `GRANT SELECT (login) ON app.users TO `+ogOutsider)
 	it.exec(`REVOKE USAGE ON SCHEMA app FROM ` + ogApp)
 	it.setGrants(cols([]string{cgtLogin}, sel), postgresv1alpha1.ObjectGrantSpec{Role: postgres.PublicGrantee,
-		Kind: postgresv1alpha1.ObjectGrantTable, Objects: []string{cgtTable}, Columns: []string{"old_id"}, Privileges: []string{sel}})
+		Kind: postgresv1alpha1.ObjectGrantColumn, Objects: []string{cgtTable}, Columns: []string{"old_id"}, Privileges: []string{sel}})
 	it.mustReconcile()
 	it.wantColumns("app.users", "login:SELECT")
 	if got := it.query(`SELECT has_column_privilege('` + ogOutsider + `', 'app.users', 'login', 'SELECT')::text ||
@@ -594,6 +598,8 @@ func ogITColumns(it *ogIT) {
 	if it.query(`SELECT count(*) FROM pg_attribute WHERE attrelid = 'app.users'::regclass AND NOT attisdropped AND attacl::text <> '{}'`) != "0" {
 		t.Fatal("column privileges left behind")
 	}
+
+	ogITPassedOnColumns(it, cols)
 
 	t.Log("views work like tables; the Role cleanup revokes exactly what is recorded")
 	it.as(ogOwner, `CREATE VIEW app.users_v AS SELECT * FROM app.users`)
@@ -623,4 +629,62 @@ func ogITColumns(it *ogIT) {
 	if len(it.database.Status.ManagedColumnGrants) != 0 {
 		t.Fatalf("dropped table not forgotten: %+v", it.database.Status.ManagedColumnGrants)
 	}
+}
+
+// ogITPassedOnColumns checks table-level revokes while the grantee passed a
+// column privilege on (the column grants it holds stay declared).
+func ogITPassedOnColumns(it *ogIT, cols func([]string, ...string) postgresv1alpha1.ObjectGrantSpec) {
+	t := it.t
+	sel := postgres.PrivilegeSelect
+	acl := func(want string) {
+		t.Helper()
+		if got := it.query(`SELECT string_agg(x.grantee::regrole || '=' || CASE WHEN x.is_grantable THEN '*' ELSE '' END || '/' || x.grantor::regrole,
+  ' ' ORDER BY x.grantee::regrole::text) FROM pg_attribute a, aclexplode(a.attacl) x
+WHERE a.attrelid = 'app.users'::regclass AND a.attname = 'login'`); got != want {
+			t.Fatalf("login: %s, want %s", got, want)
+		}
+	}
+	column := cols([]string{cgtLogin}, sel)
+	column.WithGrantOption = true
+	const chain = ogApp + "=*/" + ogOwner + " " + ogMigrator + "=*/" + ogApp + " " + ogOutsider + "=/" + ogMigrator
+	for _, tableOption := range []bool{false, true} {
+		t.Logf("revoking the whole table (grant option %t) keeps the column and what was passed on from it", tableOption)
+		table := cols(nil, sel)
+		table.WithGrantOption = tableOption
+		it.setGrants(table, column)
+		it.mustReconcile()
+		it.exec(`GRANT USAGE ON SCHEMA app TO ` + ogApp + `, ` + ogMigrator)
+		it.as(ogApp, `GRANT SELECT (login) ON app.users TO `+ogMigrator+` WITH GRANT OPTION`)
+		it.as(ogMigrator, `GRANT SELECT (login) ON app.users TO `+ogOutsider)
+		it.exec(`REVOKE USAGE ON SCHEMA app FROM ` + ogApp + `, ` + ogMigrator) // restoring must not depend on it
+		acl(chain)
+		if tableOption {
+			it.setGrants(cols(nil, sel), column)
+			it.mustReconcile()
+			acl(chain)
+		}
+		it.setGrants(column)
+		it.mustReconcile()
+		if it.has("has_table_privilege", "app.users", sel) || len(it.database.Status.ManagedObjectGrants) != 0 {
+			t.Fatalf("the table grant is still there: %v", it.ledger())
+		}
+		acl(chain)
+		if it.query(`SELECT has_schema_privilege('`+ogApp+`', 'app', 'USAGE')`) != "false" {
+			t.Fatal("USAGE lent to og_app was not taken back")
+		}
+		it.setGrants()
+		it.mustReconcile()
+		if got := it.query(`SELECT count(*) FROM pg_attribute WHERE attrelid = 'app.users'::regclass AND attname = 'login' AND attacl::text <> '{}'`); got != "0" {
+			t.Fatal("login still granted on")
+		}
+	}
+
+	t.Log("what was passed on for the whole table with a grant option given by hand still holds the revoke up")
+	it.setGrants(cols(nil, sel))
+	it.mustReconcile()
+	it.exec(`GRANT USAGE ON SCHEMA app TO ` + ogApp + `; GRANT SELECT ON app.users TO ` + ogApp + ` WITH GRANT OPTION`)
+	it.as(ogApp, `GRANT SELECT ON app.users TO `+ogOutsider)
+	it.setGrants()
+	it.wantReason(ReasonRevokeSkipped)
+	it.exec(`REVOKE SELECT ON app.users FROM ` + ogApp + ` CASCADE; REVOKE USAGE ON SCHEMA app FROM ` + ogApp)
 }

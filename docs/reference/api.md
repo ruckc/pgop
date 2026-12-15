@@ -436,17 +436,17 @@ spec:
       # status.managedObjectGrants: revoked once no entry selects the object.
       objectGrants:
         - role: string     # Grantee (same rules as grants[].role below)
-          kind: string     # table, sequence, function, procedure or type
+          kind: string     # table, column, sequence, function, procedure or type
           objects:         # 1-64 names (max 255 chars each), or ["*"] alone:
             - string       # every object of the kind (max 5000, TooManyObjects).
                            # Routines: name(argtypes) for one, name for all overloads.
                            # Missing names: ObjectNotFound (retried).
-          columns:         # Optional, 1-64: only these columns of the named tables.
-            - string       # kind table, no "*"; SELECT INSERT UPDATE REFERENCES only.
-                           # Left out: the whole table. Missing: ObjectNotFound (retried).
+          columns:         # Kind column only, required there: 1-64 columns of the tables in
+            - string       # objects (no "*"). Missing: ObjectNotFound (retried).
                            # Tracked per column in status.managedColumnGrants.
           privileges:      # table: SELECT INSERT UPDATE DELETE TRUNCATE REFERENCES
-            - string       # TRIGGER MAINTAIN(17+) ALL; sequence: USAGE SELECT UPDATE ALL;
+            - string       # TRIGGER MAINTAIN(17+) ALL; column: SELECT INSERT UPDATE
+                           # REFERENCES; sequence: USAGE SELECT UPDATE ALL;
                            # function/procedure: EXECUTE ALL; type: USAGE ALL
           withGrantOption: boolean   # not allowed for PUBLIC
       # Default privileges for objects forRole creates in the schema later

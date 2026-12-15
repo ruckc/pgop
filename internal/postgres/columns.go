@@ -29,8 +29,9 @@ import (
 //
 // They are stored apart from the table's own ACL (pg_attribute.attacl, not
 // pg_class.relacl) and add to it. PostgreSQL couples the two in one
-// direction: REVOKE SELECT ON t also takes SELECT on every column of t from
-// the grantee, whoever granted it. pgop tracks the two separately, so its
+// direction: REVOKE SELECT ON t also takes the SELECT the same grantor gave
+// the grantee on single columns of t, with CASCADE along with what the
+// grantee passed on from it. pgop tracks the two separately, so its
 // table-level REVOKE puts the column privileges back in the same transaction
 // (see revokeOnTable).
 
@@ -58,7 +59,7 @@ func (tc TableColumn) Held(grantee int64) (privileges, grantable []string) {
 var tableColumnsQuery = `SELECT a.attrelid::int8, a.attnum::int4, a.attname::text, c.relowner::int8,
   ` + aclColumns("a.attacl", "c", "c.relowner") + `
 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-WHERE a.attrelid::int8 = ANY($1) AND a.attname = ANY($2) AND a.attnum > 0 AND NOT a.attisdropped
+WHERE a.attrelid = ANY($1::oid[]) AND a.attname = ANY($2) AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY 1, 2`
 
 // ListTableColumns returns, per table OID, the columns of tables that are
@@ -192,25 +193,42 @@ func (c *Client) RevokeOnTableColumn(ctx context.Context, table int64, number in
 	return nil
 }
 
-// columnGrant is a privilege a grantee holds on one column.
+// columnGrant is a privilege on one column, as recorded in its ACL.
 type columnGrant struct {
 	column, privilege string
 	grantable         bool
+	// grantor passed the privilege on to grantee; "" when the table's owner
+	// granted it.
+	grantor, grantee string
 }
 
 // heldOnColumns lists those of privileges that grantee holds on single
-// columns of the table with OID table, granted by the table's owner.
+// columns of the table with OID table from the table's owner, followed by
+// what was passed on from them with their grant option, directly or not,
+// grantors before their grantees.
 func heldOnColumns(ctx context.Context, tx *sql.Tx, table int64, grantee string, privileges []string) ([]columnGrant, error) {
 	role := grantee
 	if IsPublic(grantee) {
 		role = ""
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT a.attname::text, x.privilege_type::text, x.is_grantable
-FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
-CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x
-WHERE c.oid = $1::int8::oid AND NOT a.attisdropped AND x.grantor = c.relowner AND x.privilege_type = ANY($3)
-  AND x.grantee = CASE WHEN $2 = '' THEN 0::oid ELSE (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = $2) END
-ORDER BY a.attnum, x.privilege_type`, table, role, pq.Array(privileges))
+	// PostgreSQL refuses circular grant options; the depth limit only keeps
+	// the recursion finite whatever the catalog says.
+	rows, err := tx.QueryContext(ctx, `WITH RECURSIVE item AS (
+  SELECT a.attnum, a.attname, c.relowner, x.grantor, x.grantee, x.privilege_type, x.is_grantable
+  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+  CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x
+  WHERE c.oid = $1::int8::oid AND NOT a.attisdropped AND x.privilege_type = ANY($3)
+), tree AS (
+  SELECT i.*, 0 AS depth FROM item i WHERE i.grantor = i.relowner
+    AND i.grantee = CASE WHEN $2 = '' THEN 0::oid ELSE (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = $2) END
+  UNION
+  SELECT i.*, t.depth + 1 FROM item i JOIN tree t ON i.attnum = t.attnum AND i.privilege_type = t.privilege_type
+    AND i.grantor = t.grantee AND t.is_grantable AND t.grantee <> 0 AND t.depth < 100
+)
+SELECT t.attname::text, t.privilege_type::text, t.is_grantable,
+  CASE WHEN t.depth = 0 THEN '' ELSE pg_catalog.pg_get_userbyid(t.grantor)::text END,
+  CASE WHEN t.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(t.grantee)::text END
+FROM tree t ORDER BY t.depth, t.attnum, t.privilege_type, t.grantor, t.grantee`, table, role, pq.Array(privileges))
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +236,7 @@ ORDER BY a.attnum, x.privilege_type`, table, role, pq.Array(privileges))
 	var out []columnGrant
 	for rows.Next() {
 		var g columnGrant
-		if err := rows.Scan(&g.column, &g.privilege, &g.grantable); err != nil {
+		if err := rows.Scan(&g.column, &g.privilege, &g.grantable, &g.grantor, &g.grantee); err != nil {
 			return nil, err
 		}
 		out = append(out, g)
@@ -226,20 +244,32 @@ ORDER BY a.attnum, x.privilege_type`, table, role, pq.Array(privileges))
 	return out, rows.Err()
 }
 
+// passedOnTable reports whether grantee passed one of privileges on the
+// whole table on to others.
+func passedOnTable(ctx context.Context, tx *sql.Tx, table int64, grantee string, privileges []string) (bool, error) {
+	var passed bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) x JOIN pg_catalog.pg_roles r ON r.oid = x.grantor
+WHERE c.oid = $1::int8::oid AND r.rolname = $2 AND x.grantor <> c.relowner AND x.privilege_type = ANY($3))`,
+		table, grantee, pq.Array(privileges)).Scan(&passed)
+	return passed, err
+}
+
 // revokeOnTable revokes table-level privileges on the table canonical (with
 // OID table) from grantee. PostgreSQL revokes the same privileges on every
-// column along with them; those the grantee held there are granted back in
-// the same transaction, so nobody sees them missing. pgop revokes a column
-// privilege only when its own ledger entry says so, and never one it did not
-// grant.
+// column along with them; those the grantee held there, and what it passed on
+// from them, are granted back in the same transaction, so nobody sees them
+// missing. pgop revokes a column privilege only when its own ledger entry
+// says so, and never one it did not grant.
+//
+// Without mode.Cascade the REVOKE fails when the grantee passed the privilege
+// on the whole table on. What it passed on for single columns does not hold
+// the revoke up: that would let the grantee keep the whole table by passing
+// on one column.
 func (c *Client) revokeOnTable(ctx context.Context, canonical string, table int64, grantee string, privileges []string,
 	mode RevokeMode) error {
 	fail := func(err error) error {
 		return fmt.Errorf("failed to revoke privileges on table %s from %q: %w", canonical, grantee, err)
-	}
-	query, err := buildSchemaObjectPrivilegesQuery(false, SchemaTable, canonical, grantee, privileges, false, mode)
-	if err != nil {
-		return err
 	}
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -250,20 +280,66 @@ func (c *Client) revokeOnTable(ctx context.Context, canonical string, table int6
 	if err != nil {
 		return fail(err)
 	}
+	if !mode.Cascade {
+		passed, err := passedOnTable(ctx, tx, table, grantee, privileges)
+		if err != nil {
+			return fail(err)
+		}
+		mode.Cascade = !passed
+	}
+	query, err := buildSchemaObjectPrivilegesQuery(false, SchemaTable, canonical, grantee, privileges, false, mode)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, query); err != nil {
 		return fail(err)
 	}
 	for _, g := range held {
-		restore, err := buildColumnPrivilegesQuery(true, canonical, g.column, grantee, []string{g.privilege}, g.grantable, RevokeMode{})
-		if err != nil {
-			return fail(err)
-		}
-		if _, err := tx.ExecContext(ctx, restore); err != nil {
-			return fail(fmt.Errorf("keeping %s on column %q: %w", g.privilege, g.column, err))
+		if err := restoreColumnGrant(ctx, tx, canonical, table, g); err != nil {
+			return fail(fmt.Errorf("keeping %s on column %q for %q: %w", g.privilege, g.column, g.grantee, err))
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fail(err)
+	}
+	return nil
+}
+
+// restoreColumnGrant grants g on the table canonical (with OID table) again.
+// What a role passed on is granted as that role, so that it stays the grantor
+// and the privilege still goes when its own does.
+func restoreColumnGrant(ctx context.Context, tx *sql.Tx, canonical string, table int64, g columnGrant) error {
+	query, err := buildColumnPrivilegesQuery(true, canonical, g.column, g.grantee, []string{g.privilege}, g.grantable, RevokeMode{})
+	if err != nil {
+		return err
+	}
+	if g.grantor == "" {
+		_, err := tx.ExecContext(ctx, query)
+		return err
+	}
+	grantor, err := renderGrantee(g.grantor)
+	if err != nil {
+		return err
+	}
+	// Naming the table takes USAGE on its schema, which the grantor may have
+	// lost since: lend it for the statement.
+	var schema string
+	var usage bool
+	if err := tx.QueryRowContext(ctx, `SELECT n.nspname::text, pg_catalog.has_schema_privilege($2::name, n.oid, 'USAGE')
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $1::int8::oid`,
+		table, g.grantor).Scan(&schema, &usage); err != nil {
+		return err
+	}
+	statements := []string{"SET LOCAL ROLE " + grantor, query, "SET LOCAL ROLE NONE"}
+	if !usage {
+		object := "SCHEMA " + quoteIdent(schema)
+		statements = append([]string{buildGrantQuery([]string{PrivilegeUsage}, object, grantor, false)}, statements...)
+		statements = append(statements, buildRevokeQuery([]string{PrivilegeUsage}, object, grantor, RevokeMode{}))
+	}
+	for _, s := range statements {
+		if _, err := tx.ExecContext(ctx, s); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -24,7 +24,7 @@ directory, and every manifest on this page is validated against the CRDs by
 | Who may connect | Database `spec.grants` (`CONNECT`) and `publicPrivileges.connect: false` | PostgreSQL lets every role connect by default |
 | Access to a schema | `schemas[].grants` (`USAGE`, `CREATE`) | |
 | Access to existing tables, sequences, functions, types | `schemas[].objectGrants` | `"*"` for every object of a kind |
-| Access to some columns of a table | `schemas[].objectGrants` with `columns` | `SELECT`, `INSERT`, `UPDATE`, `REFERENCES`; only adds access |
+| Access to some columns of a table | `schemas[].objectGrants` with kind `column` | `SELECT`, `INSERT`, `UPDATE`, `REFERENCES`; only adds access |
 | Access to tables created later | `schemas[].defaultPrivileges` | For the role that creates them (the migrator) |
 | Privileges a Role writer must not get alone | Cluster `spec.rolePolicy` | Privileged attributes, `pg_*` roles, outside roles, untrusted extensions, custom settings, adoption |
 

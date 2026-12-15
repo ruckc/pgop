@@ -46,7 +46,7 @@ var _ = Describe("Column grants", func() {
 		return f
 	}
 	cg := func(columns []string, privileges ...string) postgresv1alpha1.ObjectGrantSpec {
-		return postgresv1alpha1.ObjectGrantSpec{Role: grantTestRole, Kind: postgresv1alpha1.ObjectGrantTable, Objects: []string{cgtTable},
+		return postgresv1alpha1.ObjectGrantSpec{Role: grantTestRole, Kind: postgresv1alpha1.ObjectGrantColumn, Objects: []string{cgtTable},
 			Columns: columns, Privileges: privileges}
 	}
 	newDB := func(grants ...postgresv1alpha1.ObjectGrantSpec) *postgresv1alpha1.Database {
@@ -99,6 +99,7 @@ var _ = Describe("Column grants", func() {
 	It("merges entries on the same column and tracks table and column grants apart", func() {
 		f := newFake()
 		whole := cg(nil, postgres.PrivilegeSelect)
+		whole.Kind = postgresv1alpha1.ObjectGrantTable
 		db := newDB(cg([]string{cgtID}, postgres.PrivilegeSelect), cg([]string{cgtID}, postgres.PrivilegeUpdate), whole)
 		Expect(reconcile(f, db)).To(Succeed())
 		Expect(ledger(db)).To(Equal([]string{"sales.users.id#1 SELECT,UPDATE"}))
@@ -196,9 +197,11 @@ var _ = Describe("Column grants", func() {
 	It("refuses malformed entries instead of widening them to the table", func() {
 		seq := cg([]string{cgtID}, postgres.PrivilegeSelect)
 		seq.Kind = postgresv1alpha1.ObjectGrantSequence
+		table := cg([]string{cgtID}, postgres.PrivilegeSelect)
+		table.Kind = postgresv1alpha1.ObjectGrantTable
 		star := cg([]string{cgtID}, postgres.PrivilegeSelect)
 		star.Objects = []string{selectAll}
-		for _, g := range []postgresv1alpha1.ObjectGrantSpec{seq, star, cg([]string{}, postgres.PrivilegeSelect),
+		for _, g := range []postgresv1alpha1.ObjectGrantSpec{seq, table, star, cg(nil, postgres.PrivilegeSelect), cg([]string{}, postgres.PrivilegeSelect),
 			cg([]string{selectAll}, postgres.PrivilegeSelect), cg([]string{cgtID}, postgres.PrivilegeDelete),
 			cg([]string{cgtID}, postgres.PrivilegeAll)} {
 			f := newFake()

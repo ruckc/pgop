@@ -67,8 +67,10 @@ import (
 // longer listed, or no longer eligible) has the privileges pgop added
 // revoked, and one that was dropped is forgotten.
 //
-// An entry with columns grants on these columns of the named tables instead
-// of the whole table, under the same rules. Each column is a target of its
+// An entry of kind column grants on some columns of the named tables instead
+// of the whole table, under the same rules. It is a kind of its own, so that
+// an entry whose columns got lost (a null stripped by a client, an older CRD)
+// is refused instead of becoming a grant on the whole table. Each column is a target of its
 // own, recorded in status.managedColumnGrants; the engine handles both
 // ledgers as one.
 
@@ -355,7 +357,11 @@ func (p *objectPlanner) entries(managedSchemas map[string]bool) ([]objectEntry, 
 }
 
 func (p *objectPlanner) entry(schema, at string, g postgresv1alpha1.ObjectGrantSpec) (objectEntry, error) {
-	ki, ok := objectKindOf(g.Kind)
+	kind := g.Kind
+	if kind == postgresv1alpha1.ObjectGrantColumn {
+		kind = postgresv1alpha1.ObjectGrantTable // selected, checked and counted like tables
+	}
+	ki, ok := objectKindOf(kind)
 	if !ok {
 		return objectEntry{}, fmt.Errorf("%s: unsupported kind %q", at, g.Kind)
 	}
@@ -363,7 +369,7 @@ func (p *objectPlanner) entry(schema, at string, g postgresv1alpha1.ObjectGrantS
 	if err != nil {
 		return objectEntry{}, fmt.Errorf("%s: %w", at, err)
 	}
-	if err := checkColumns(ki, g); err != nil {
+	if err := checkColumns(g); err != nil {
 		return objectEntry{}, fmt.Errorf("%s: %w", at, err)
 	}
 	grantee := postgres.CanonicalGrantee(g.Role)
@@ -393,18 +399,18 @@ func (p *objectPlanner) entry(schema, at string, g postgresv1alpha1.ObjectGrantS
 
 // checkColumns checks the columns of an entry (the CRD does too; an entry
 // meant for some columns must never end up as a grant on the whole table).
-func checkColumns(kind objectKindInfo, g postgresv1alpha1.ObjectGrantSpec) error {
+func checkColumns(g postgresv1alpha1.ObjectGrantSpec) error {
 	switch {
-	case g.Columns == nil:
+	case g.Kind != postgresv1alpha1.ObjectGrantColumn && len(g.Columns) == 0:
 		return nil
+	case g.Kind != postgresv1alpha1.ObjectGrantColumn:
+		return errors.New("columns only apply to kind column")
 	case len(g.Columns) == 0:
-		return errors.New("columns is empty or null: name the columns, or leave it out to grant on the whole table")
-	case kind.pg != postgres.SchemaTable:
-		return errors.New("columns only apply to kind table")
+		return errors.New("kind column needs columns (for the whole table use kind table)")
 	case slices.Contains(g.Objects, selectAll):
 		return fmt.Errorf("columns need named tables: %q cannot be used in objects", selectAll)
 	case slices.Contains(g.Columns, selectAll) || slices.Contains(g.Columns, ""):
-		return errors.New("columns are named one by one: leave columns out to grant on the whole table")
+		return errors.New("columns are named one by one: use kind table to grant on the whole table")
 	}
 	for _, p := range g.Privileges {
 		if !slices.Contains(postgres.ColumnPrivileges, p) {
@@ -473,8 +479,9 @@ func (p *objectPlanner) list(ctx context.Context, g *objectGroup) {
 // query (none when no entry names columns).
 func (p *objectPlanner) listColumns(ctx context.Context, g *objectGroup) {
 	var tables []int64
+	named := setOf(g.columnTables)
 	for _, o := range g.objects {
-		if slices.Contains(g.columnTables, o.Name) {
+		if named[o.Name] {
 			tables = append(tables, o.OID)
 		}
 	}
@@ -590,7 +597,7 @@ func (p *objectPlanner) add(ctx context.Context, e objectEntry, o postgres.Schem
 		return nil
 	}
 	p.objects[objectKey(objectTarget(e.kind.pg, e.schema, o.Identity, o.OID, e.grantee))] = o
-	if e.columns == nil {
+	if len(e.columns) == 0 {
 		p.want(e, objectTarget(e.kind.pg, e.schema, o.Identity, o.OID, e.grantee), privs)
 		return nil
 	}
@@ -630,7 +637,7 @@ func (p *objectPlanner) plan(ctx context.Context, managedSchemas map[string]bool
 		g := p.group(e)
 		g.all = g.all || e.all
 		g.names = append(g.names, e.names...)
-		if e.columns != nil {
+		if len(e.columns) > 0 {
 			g.columnTables = append(g.columnTables, e.names...)
 			g.columnNames = append(g.columnNames, e.columns...)
 		}

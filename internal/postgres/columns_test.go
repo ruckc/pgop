@@ -68,7 +68,7 @@ func TestBuildColumnPrivilegesQuery(t *testing.T) {
 }
 
 func TestTableColumnsQueryUsesBindParameters(t *testing.T) {
-	for _, part := range []string{"ANY($1)", "ANY($2)", "a.attnum > 0", "NOT a.attisdropped"} {
+	for _, part := range []string{"ANY($1::oid[])", "ANY($2)", "a.attnum > 0", "NOT a.attisdropped"} {
 		if !strings.Contains(tableColumnsQuery, part) {
 			t.Errorf("%q not in %s", part, tableColumnsQuery)
 		}

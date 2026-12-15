@@ -224,7 +224,7 @@ spec:
 			setSchema(`[{"role":"og_app","kind":"table","objects":["u1"],"privileges":["SELECT"]}]`, `[]`)
 			Eventually(func(g Gomega) { g.Expect(column(g, "secret")).To(BeTrue()) }).Should(Succeed())
 
-			setSchema(`[{"role":"og_app","kind":"table","objects":["u1"],"columns":["id","login"],"privileges":["SELECT"]}]`, `[]`)
+			setSchema(`[{"role":"og_app","kind":"column","objects":["u1"],"columns":["id","login"],"privileges":["SELECT"]}]`, `[]`)
 			Eventually(func(g Gomega) {
 				g.Expect(column(g, "secret")).To(BeFalse())
 				g.Expect(column(g, "id")).To(BeTrue())
@@ -251,7 +251,7 @@ spec:
 
 		It("lets a Role holding object grants and default privileges be deleted", func() {
 			setSchema(`[{"role":"og_app","kind":"table","objects":["*"],"privileges":["SELECT"],"withGrantOption":true},`+
-				`{"role":"og_app","kind":"table","objects":["u1"],"columns":["id"],"privileges":["UPDATE"]},`+
+				`{"role":"og_app","kind":"column","objects":["u1"],"columns":["id"],"privileges":["UPDATE"]},`+
 				`{"role":"og_app","kind":"function","objects":["f"],"privileges":["EXECUTE"]}]`,
 				`[{"forRole":"og_migrator","role":"og_app","kind":"table","privileges":["SELECT"]}]`)
 			waitReady()

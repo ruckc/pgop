@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	postgresv1alpha1 "github.com/ruckc/pgop/api/v1alpha1"
@@ -122,52 +123,51 @@ var _ = Describe("Object grant CRD validation", func() {
 		expectInvalid(create("many", postgresv1alpha1.SchemaSpec{Name: celSchema, ObjectGrants: many}), "objectGrants")
 	})
 
-	It("accepts columns only on named tables with column privileges", func() {
+	It("accepts columns exactly with kind column, on named tables and with column privileges", func() {
 		cg := func(kind postgresv1alpha1.ObjectGrantKind, objects, columns []string, privileges ...string) postgresv1alpha1.SchemaSpec {
 			g := og(kind, objects, privileges...)
 			g.Columns = columns
 			return postgresv1alpha1.SchemaSpec{Name: celSchema, ObjectGrants: []postgresv1alpha1.ObjectGrantSpec{g}}
 		}
-		table, users, id := postgresv1alpha1.ObjectGrantTable, []string{cgtTable}, []string{cgtID}
-		Expect(create("cols", cg(table, users, []string{cgtID, `We"ird; DROP`}, postgres.PrivilegeSelect, postgres.PrivilegeInsert,
+		column, users, id := postgresv1alpha1.ObjectGrantColumn, []string{cgtTable}, []string{cgtID}
+		Expect(create("cols", cg(column, users, []string{cgtID, `We"ird; DROP`}, postgres.PrivilegeSelect, postgres.PrivilegeInsert,
 			postgres.PrivilegeUpdate, postgres.PrivilegeReferences))).To(Succeed())
 
 		for _, p := range []string{postgres.PrivilegeAll, postgres.PrivilegeDelete, postgres.PrivilegeTrigger} {
-			expectInvalid(create("cpriv", cg(table, users, id, p)), "column privileges are")
+			expectInvalid(create("cpriv", cg(column, users, id, p)), "column privileges are")
 		}
-		expectInvalid(create("cseq", cg(postgresv1alpha1.ObjectGrantSequence, users, id, postgres.PrivilegeSelect)), "only apply to kind table")
-		expectInvalid(create("cstar", cg(table, all, id, postgres.PrivilegeSelect)), "named tables")
-		expectInvalid(create("cstarcol", cg(table, users, all, postgres.PrivilegeSelect)), "leave columns out")
-		expectInvalid(create("cdup", cg(table, users, []string{cgtID, cgtID}, postgres.PrivilegeSelect)), "Duplicate")
-		expectInvalid(create("clong", cg(table, users, []string{strings.Repeat("x", 64)}, postgres.PrivilegeSelect)), "columns")
+		for _, kind := range []postgresv1alpha1.ObjectGrantKind{postgresv1alpha1.ObjectGrantTable, postgresv1alpha1.ObjectGrantSequence} {
+			expectInvalid(create("ckind", cg(kind, users, id, postgres.PrivilegeSelect)), "only apply to kind column")
+		}
+		expectInvalid(create("cstar", cg(column, all, id, postgres.PrivilegeSelect)), "named tables")
+		expectInvalid(create("cstarcol", cg(column, users, all, postgres.PrivilegeSelect)), "use kind table")
+		expectInvalid(create("cdup", cg(column, users, []string{cgtID, cgtID}, postgres.PrivilegeSelect)), "Duplicate")
+		expectInvalid(create("clong", cg(column, users, []string{strings.Repeat("x", 64)}, postgres.PrivilegeSelect)), "columns")
+		expectInvalid(create("cnone", cg(column, users, nil, postgres.PrivilegeSelect)), "kind column needs columns")
+	})
 
-		By("rejecting an empty list, and keeping a null apart from no columns at all")
+	It("rejects a column grant whose columns got lost, however it is written", func() {
+		spec := func(columns string) string {
+			return fmt.Sprintf(`{"clusterRef":{"name":%q},"schemas":[{"name":%q,"objectGrants":[{"role":%q,"kind":"column",
+"objects":["users"],"privileges":["SELECT"]%s}]}]}`, nonexistentCluster, celSchema, grantTestRole, columns)
+		}
 		raw := func(name, columns string) *unstructured.Unstructured {
 			u := &unstructured.Unstructured{}
-			ExpectWithOffset(1, u.UnmarshalJSON(fmt.Appendf(nil, `{"apiVersion":%q,"kind":"Database","metadata":{"name":%q,"namespace":%q},
-"spec":{"clusterRef":{"name":%q},"schemas":[{"name":%q,"objectGrants":[{"role":%q,"kind":"table","objects":["users"],
-"privileges":["SELECT"],"columns":%s}]}]}}`, postgresv1alpha1.GroupVersion.String(), name+"-"+suffix, ns, nonexistentCluster,
-				celSchema, grantTestRole, columns))).To(Succeed())
+			ExpectWithOffset(1, u.UnmarshalJSON(fmt.Appendf(nil, `{"apiVersion":%q,"kind":"Database","metadata":{"name":%q,"namespace":%q},"spec":%s}`,
+				postgresv1alpha1.GroupVersion.String(), name+"-"+suffix, ns, spec(columns)))).To(Succeed())
 			return u
 		}
-		expectInvalid(k8sClient.Create(ctx, raw("cempty", "[]")), "columns")
-		expectInvalid(create("cemptygo", cg(table, users, []string{}, postgres.PrivilegeSelect)), "columns")
-		null := raw("cnull", "null")
-		Expect(k8sClient.Create(ctx, null)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, null) })
-		db := &postgresv1alpha1.Database{}
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(null), db)).To(Succeed())
-		got := db.Spec.Schemas[0].ObjectGrants[0]
-		Expect(got.Columns).NotTo(BeNil())
-		Expect(checkColumns(objectKindInfos[0], got)).To(MatchError(ContainSubstring("columns is empty or null")))
-		By("letting the operator patch and update the status of such a Database")
-		base := db.DeepCopy()
-		db.Labels = map[string]string{"updated": "yes"}
-		Expect(k8sClient.Patch(ctx, db, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))).To(Succeed())
-		db.Status.DatabaseName = "x"
-		Expect(k8sClient.Status().Update(ctx, db)).To(Succeed())
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(null), db)).To(Succeed())
-		Expect(db.Spec.Schemas[0].ObjectGrants[0].Columns).NotTo(BeNil())
+		good := raw("lost", `,"columns":["id"]`)
+		Expect(k8sClient.Create(ctx, good)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, good) })
+		for i, columns := range []string{"", `,"columns":null`, `,"columns":[]`} {
+			By("columns: " + columns)
+			expectInvalid(k8sClient.Create(ctx, raw(fmt.Sprintf("lost%d", i), columns)), "columns")
+			// A JSON merge patch (kubectl apply on custom resources) drops nulls
+			// inside lists before anything can validate them.
+			expectInvalid(k8sClient.Patch(ctx, good.DeepCopy(), client.RawPatch(types.MergePatchType,
+				[]byte(`{"spec":`+spec(columns)+`}`))), "columns")
+		}
 	})
 
 	It("applies the grantee rules and refuses the grant option to PUBLIC", func() {

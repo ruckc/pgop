@@ -127,18 +127,17 @@ Keep them if you use them, or delete them as well.
 
 ## Unreleased: column grants
 
-- New, opt-in: `Database.spec.schemas[].objectGrants[].columns` grants on some
-  columns of a table instead of the whole table. See
+- New, opt-in: `objectGrants` entries of kind `column` grant on some columns of
+  a table instead of the whole table. See
   [Databases → Granting on columns](user-guide/databases.md#granting-on-columns).
-- **Upgrade the CRDs and the operator before you use `columns`.** An older CRD
-  drops the field and an older operator ignores it, and both leave a grant on
-  the whole table.
-- **Before you go back to an older release**, remove the entries that use
-  `columns` and wait until `status.managedColumnGrants` is empty. An older
-  operator would grant on the whole tables, and it does not revoke the column
-  privileges.
-- Revoking a privilege on a table no longer takes the role's column
-  privileges granted outside pgop with it (PostgreSQL does that). One that is
+  An older CRD rejects the kind. An older operator refuses it, and changes no
+  object grants of that Database until the entry is gone.
+- **Before you go back to an older release**, remove the entries of kind
+  `column` and wait until `status.managedColumnGrants` is empty: an older
+  operator does not revoke the column privileges, and forgets they were pgop's.
+- When pgop revokes a privilege on a table, the role now keeps the same
+  privilege on single columns where it was granted outside pgop (PostgreSQL
+  takes both). One that is
   left on a role can now hold up deleting its Role (`RoleDropBlocked`), as
   every other privilege granted outside pgop does.
 
