@@ -513,12 +513,13 @@ type SchemaSpec struct {
 }
 
 // ObjectGrantKind is the kind of schema object an object grant is on.
-// +kubebuilder:validation:Enum=table;sequence;function;procedure;type
+// +kubebuilder:validation:Enum=table;column;sequence;function;procedure;type
 type ObjectGrantKind string
 
 // Object grant kinds.
 const (
 	ObjectGrantTable     ObjectGrantKind = "table"
+	ObjectGrantColumn    ObjectGrantKind = "column"
 	ObjectGrantSequence  ObjectGrantKind = "sequence"
 	ObjectGrantFunction  ObjectGrantKind = "function"
 	ObjectGrantProcedure ObjectGrantKind = "procedure"
@@ -533,6 +534,11 @@ const (
 // +kubebuilder:validation:XValidation:rule="self.kind != 'sequence' || self.privileges.all(p, p in ['USAGE', 'SELECT', 'UPDATE', 'ALL'])",message="sequence privileges are USAGE, SELECT, UPDATE or ALL"
 // +kubebuilder:validation:XValidation:rule="!(self.kind in ['function', 'procedure']) || self.privileges.all(p, p in ['EXECUTE', 'ALL'])",message="function and procedure privileges are EXECUTE or ALL"
 // +kubebuilder:validation:XValidation:rule="self.kind != 'type' || self.privileges.all(p, p in ['USAGE', 'ALL'])",message="type privileges are USAGE or ALL"
+// +kubebuilder:validation:XValidation:rule="self.kind != 'column' || has(self.columns)",message="kind column needs columns (for the whole table use kind table)"
+// +kubebuilder:validation:XValidation:rule="!has(self.columns) || self.kind == 'column'",message="columns only apply to kind column"
+// +kubebuilder:validation:XValidation:rule="self.kind != 'column' || self.privileges.all(p, p in ['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'])",message="column privileges are SELECT, INSERT, UPDATE or REFERENCES"
+// +kubebuilder:validation:XValidation:rule="self.kind != 'column' || !self.objects.exists(o, o == '*')",message="columns need named tables: \"*\" cannot be used in objects"
+// +kubebuilder:validation:XValidation:rule="!has(self.columns) || !self.columns.exists(c, c == '*')",message="columns are named one by one: use kind table to grant on the whole table"
 type ObjectGrantSpec struct {
 	// role is the grantee: the PostgreSQL name of a role (a raw PostgreSQL
 	// role name, not a Role resource name), or PUBLIC (upper case) for every
@@ -546,7 +552,8 @@ type ObjectGrantSpec struct {
 	Role string `json:"role"`
 
 	// kind is the kind of object: table (also views, materialized views and
-	// foreign tables), sequence, function (also aggregates), procedure or
+	// foreign tables), column (the columns listed in columns, of the tables
+	// named in objects), sequence, function (also aggregates), procedure or
 	// type (also domains, enums and ranges).
 	// +kubebuilder:validation:Required
 	Kind ObjectGrantKind `json:"kind"`
@@ -566,9 +573,25 @@ type ObjectGrantSpec struct {
 	// +kubebuilder:validation:items:MaxLength=255
 	Objects []string `json:"objects"`
 
+	// columns are the columns to grant on, for kind column (required there,
+	// not allowed for other kinds): GRANT SELECT (id, login) ON each table
+	// named in objects. They are written as stored in PostgreSQL
+	// (case-sensitive, without quotes). Every named table must have every
+	// column: a missing one is reported (reason ObjectNotFound) and retried.
+	// A column grant only adds access: it does not narrow what the role can
+	// already read or write through the whole table, PUBLIC or another role.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=63
+	Columns []string `json:"columns,omitempty"`
+
 	// privileges lists the privileges to grant. Tables: SELECT, INSERT,
 	// UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN (PostgreSQL 17
-	// and later) or ALL (all of these but MAINTAIN). Sequences: USAGE,
+	// and later) or ALL (all of these but MAINTAIN). Columns: SELECT,
+	// INSERT, UPDATE, REFERENCES. Sequences: USAGE,
 	// SELECT, UPDATE or ALL. Functions and procedures: EXECUTE (or ALL).
 	// Types: USAGE (or ALL).
 	// +kubebuilder:validation:Required
@@ -686,6 +709,51 @@ type ManagedObjectGrant struct {
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:items:MaxLength=16
+	GrantOptions []string `json:"grantOptions,omitempty"`
+}
+
+// ManagedColumnGrant records the privileges pgop granted a role on one
+// column of a table.
+type ManagedColumnGrant struct {
+	// schema is the schema the table is in.
+	// +kubebuilder:validation:MaxLength=63
+	Schema string `json:"schema"`
+
+	// object is the table as PostgreSQL renders it (schema-qualified and
+	// quoted), as last seen.
+	// +kubebuilder:validation:MaxLength=1024
+	Object string `json:"object"`
+
+	// oid is the table's OID, by which pgop follows it across renames.
+	OID int64 `json:"oid"`
+
+	// column is the name of the column, as last seen.
+	// +kubebuilder:validation:MaxLength=63
+	Column string `json:"column"`
+
+	// columnNumber is the column's number in the table (pg_attribute.attnum),
+	// by which pgop follows it across renames. PostgreSQL never uses the
+	// number of a dropped column again.
+	ColumnNumber int32 `json:"columnNumber"`
+
+	// role is the grantee: a PostgreSQL role, or PUBLIC.
+	// +kubebuilder:validation:MaxLength=63
+	Role string `json:"role"`
+
+	// privileges are the privileges pgop added. Only these are revoked once
+	// no entry selects the column.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=4
+	// +kubebuilder:validation:items:MaxLength=16
+	Privileges []string `json:"privileges,omitempty"`
+
+	// grantOptions are the privileges whose grant option pgop added.
+	// Revoking them cascades to what the grantee passed on.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=4
 	// +kubebuilder:validation:items:MaxLength=16
 	GrantOptions []string `json:"grantOptions,omitempty"`
 }
@@ -886,6 +954,19 @@ type DatabaseStatus struct {
 	// +listMapKey=role
 	// +kubebuilder:validation:MaxItems=4096
 	ManagedObjectGrants []ManagedObjectGrant `json:"managedObjectGrants,omitempty"`
+
+	// managedColumnGrants lists the privileges pgop has granted on single
+	// columns (spec.schemas[].objectGrants[].columns), per column and grantee.
+	// Only these are revoked once no entry selects the column any more; a
+	// dropped column or table is forgotten. managedObjectGrants and
+	// managedColumnGrants together hold at most 4096 entries.
+	// +optional
+	// +listType=map
+	// +listMapKey=oid
+	// +listMapKey=columnNumber
+	// +listMapKey=role
+	// +kubebuilder:validation:MaxItems=4096
+	ManagedColumnGrants []ManagedColumnGrant `json:"managedColumnGrants,omitempty"`
 
 	// managedDefaultPrivileges lists the default privileges pgop has set
 	// (spec.schemas[].defaultPrivileges). Only these are removed once they

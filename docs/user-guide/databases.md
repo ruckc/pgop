@@ -493,6 +493,11 @@ spec:
           kind: type
           objects: [mood]
           privileges: [USAGE]
+        - role: directory_sync
+          kind: column                 # some columns, not the whole table
+          objects: [users]             # the tables
+          columns: [id, login]
+          privileges: [SELECT]
 ```
 
 ### Selecting objects
@@ -522,6 +527,33 @@ spec:
 - A named object that does not exist (yet) is reported with reason
   `ObjectNotFound` and retried; the other grants are still applied.
 - pgop reads each kind of each schema with one catalog query per reconcile.
+
+### Granting on columns
+
+An entry of kind `column` grants on the `columns` of the tables named in
+`objects` (`GRANT SELECT (id, login) ON app.users TO ...`). The grantee can run
+`SELECT id, login FROM app.users`, but not `SELECT *`, nor read any other column.
+
+- The privileges are the ones PostgreSQL has on columns: `SELECT`, `INSERT`,
+  `UPDATE` and `REFERENCES` (not `ALL`). Name the tables (`"*"` is not
+  accepted) and at most 64 columns, as PostgreSQL stores their names. To give
+  different columns on different tables, or different privileges per column,
+  use several entries; entries for the same role and column add up.
+- **A column grant only adds access.** It does not hide columns from a role
+  that can read the whole table some other way: an entry of kind `table`,
+  default privileges, a grant to `PUBLIC`, a role it
+  is a member of, or a `GRANT` made by hand. Columns limit what is read, not
+  which rows: for that, use a view or row-level security.
+- Every named table must have every column. A missing one is reported with
+  reason `ObjectNotFound` and retried; the other columns are granted on. System
+  columns (`ctid`, ...) count as missing.
+- Changing an entry from kind `table` to kind `column` grants the columns before
+  it revokes the table, so the grantee keeps reading the columns that remain.
+- `columns` is required for kind `column`, and not accepted for other kinds. An
+  entry whose list got lost (a blank value from a template, for example) is
+  rejected; it never becomes a grant on the whole table.
+- `status.objectGrants` counts the tables of kind `column` entries under kind
+  `table`.
 
 ### Which objects pgop grants on
 
@@ -596,8 +628,18 @@ role is fine: it runs as that role.
   recorded name is updated), and the revoke reaches it wherever it is now. A
   dropped object is forgotten; a new object created under the same name is
   another object, with an entry of its own.
-- The ledger holds at most 4096 entries (one per object and grantee) and
-  about 512 KiB. A change that would exceed either grants nothing new
+- `status.managedColumnGrants` records the same **per column and grantee** for
+  entries of kind `column`. A column is followed by its number in the table: after
+  a rename the privileges pgop added to it are revoked, unless the entry names
+  the new name too.
+- In PostgreSQL, `REVOKE SELECT ON t` also takes `SELECT` on every column of `t`
+  from the role. When pgop revokes a privilege on a table it puts the column
+  privileges the role held there back in the same transaction, along with what
+  the role passed on from them. Passing a column privilege on therefore does
+  not hold up revoking the whole table. If something passed on cannot be put
+  back, the revoke stands and the error is reported.
+- The two ledgers together hold at most 4096 entries (one per object, or
+  column, and grantee) and about 512 KiB. A change that would exceed either grants nothing new
   (`TooManyGrants`); revokes still run. For large schemas, grant to one
   group role and make the application roles members of it.
 - `status.objectGrants[].granted` counts the objects with a grant to an
@@ -606,7 +648,6 @@ role is fine: it runs as that role.
 - Grantees follow the [grantee policy](#grantee-policy); grants to a Role
   being deleted are paused and revoked (see
   [Roles: deletion](roles.md#deletion)).
-- Column privileges (`GRANT SELECT (col) ON ...`) are not supported.
 
 ## Default Privileges
 

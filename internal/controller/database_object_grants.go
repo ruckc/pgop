@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -65,11 +66,20 @@ import (
 // (status.managedObjectGrants): an object that is no longer selected (no
 // longer listed, or no longer eligible) has the privileges pgop added
 // revoked, and one that was dropped is forgotten.
+//
+// An entry of kind column grants on some columns of the named tables instead
+// of the whole table, under the same rules. It is a kind of its own, so that
+// an entry whose columns got lost (a null stripped by a client, an older CRD)
+// is refused instead of becoming a grant on the whole table. Each column is a target of its
+// own, recorded in status.managedColumnGrants; the engine handles both
+// ledgers as one.
 
 // Limits.
 const (
-	// objectGrantLedgerLimit and defaultPrivilegeLedgerLimit are the maxItems
-	// of status.managedObjectGrants and status.managedDefaultPrivileges.
+	// objectGrantLedgerLimit is the most entries status.managedObjectGrants
+	// and status.managedColumnGrants hold together (the maxItems of each);
+	// defaultPrivilegeLedgerLimit is the maxItems of
+	// status.managedDefaultPrivileges.
 	objectGrantLedgerLimit      ledgerLimit = 4096
 	defaultPrivilegeLedgerLimit ledgerLimit = 2048
 	// maxObjectsPerKind is the most objects "*" may select per kind and
@@ -84,7 +94,7 @@ const (
 	// longer identities (functions with very many arguments) are skipped.
 	maxIdentityLength = 1024
 	// objectLedgerByteBudget bounds the estimated size of
-	// status.managedObjectGrants, well below etcd's object size limit
+	// status.managedObjectGrants and status.managedColumnGrants, well below etcd's object size limit
 	// together with the other ledgers.
 	objectLedgerByteBudget = 512 * 1024
 )
@@ -163,12 +173,25 @@ func objectTarget(kind postgres.SchemaObjectKind, schema, identity string, oid i
 		Grantee: postgres.CanonicalGrantee(grantee)}
 }
 
-// objectKey identifies the object of an object grant target.
+// columnTarget is the ledger target of privileges on one column of a table.
+func columnTarget(schema, identity string, oid int64, column string, number int32, grantee string) grantTarget {
+	t := objectTarget(postgres.SchemaTable, schema, identity, oid, grantee)
+	t.Column, t.ColumnNumber = column, number
+	return t
+}
+
+// objectKey identifies the object of an object grant target (for a column,
+// its table).
 func objectKey(t grantTarget) string {
 	if t.OID != 0 {
 		return fmt.Sprintf("%s|#%d", t.Kind, t.OID)
 	}
 	return string(t.Kind) + "|" + t.Name
+}
+
+// columnKey identifies the column of a column grant target.
+func columnKey(t grantTarget) string {
+	return fmt.Sprintf("%s|%d", objectKey(t), t.ColumnNumber)
 }
 
 // parseRoutineName splits a routine entry of objects into its name and
@@ -198,6 +221,12 @@ type objectGrantClient interface {
 		grantee string, privileges []string, withGrantOption bool) error
 	RevokeOnSchemaObject(ctx context.Context, kind postgres.SchemaObjectKind, schema, identity string, oid int64,
 		grantee string, privileges []string, mode postgres.RevokeMode) error
+	ListTableColumns(ctx context.Context, tables []int64, names []string) (map[int64][]postgres.TableColumn, error)
+	ResolveTableColumn(ctx context.Context, table int64, number int32) (string, bool, error)
+	GrantOnTableColumn(ctx context.Context, schema, identity string, table int64, column string, number int32,
+		grantee string, privileges []string, withGrantOption bool) error
+	RevokeOnTableColumn(ctx context.Context, table int64, number int32, grantee string, privileges []string,
+		mode postgres.RevokeMode) error
 	HeldDefaultPrivileges(ctx context.Context, t postgres.DefaultPrivilegesTarget, grantee string) ([]string, []string, error)
 	GrantDefaultPrivileges(ctx context.Context, t postgres.DefaultPrivilegesTarget, grantee string, privileges []string,
 		withGrantOption bool) error
@@ -216,6 +245,8 @@ type objectEntry struct {
 	withGrantOption bool
 	all             bool
 	names           []string
+	// columns are the columns granted on, nil for the whole object.
+	columns []string
 }
 
 // objectGroup is the objects of one kind in one schema the entries select.
@@ -227,7 +258,11 @@ type objectGroup struct {
 	sigs    map[string]int64 // routine signature -> OID (absent: not found)
 	badSigs map[string]bool  // routine signatures the server could not parse
 	objects []postgres.SchemaObject
-	// failed: the objects could not be listed (or "*" selects too many);
+	// columnTables and columnNames are the tables and columns the entries
+	// with columns name; columns are those found, by table OID.
+	columnTables, columnNames []string
+	columns                   map[int64][]postgres.TableColumn
+	// failed: the objects or columns could not be listed (or "*" selects too many);
 	// the ledger entries of the group are kept as they are.
 	failed bool
 }
@@ -286,7 +321,8 @@ type objectPlanner struct {
 	order   []string // group keys in spec order
 	stats   map[string]*objectStats
 	desired map[string]privilegeGrant
-	objects map[string]postgres.SchemaObject // target kind|identity -> object
+	objects map[string]postgres.SchemaObject // objectKey -> object
+	columns map[string]postgres.TableColumn  // columnKey -> column
 	fields  []string
 	byField map[string][]string // field -> desired keys
 
@@ -321,12 +357,19 @@ func (p *objectPlanner) entries(managedSchemas map[string]bool) ([]objectEntry, 
 }
 
 func (p *objectPlanner) entry(schema, at string, g postgresv1alpha1.ObjectGrantSpec) (objectEntry, error) {
-	ki, ok := objectKindOf(g.Kind)
+	kind := g.Kind
+	if kind == postgresv1alpha1.ObjectGrantColumn {
+		kind = postgresv1alpha1.ObjectGrantTable // selected, checked and counted like tables
+	}
+	ki, ok := objectKindOf(kind)
 	if !ok {
 		return objectEntry{}, fmt.Errorf("%s: unsupported kind %q", at, g.Kind)
 	}
 	privs, err := normalizeObjectPrivileges(ki.pg, g.Privileges)
 	if err != nil {
+		return objectEntry{}, fmt.Errorf("%s: %w", at, err)
+	}
+	if err := checkColumns(g); err != nil {
 		return objectEntry{}, fmt.Errorf("%s: %w", at, err)
 	}
 	grantee := postgres.CanonicalGrantee(g.Role)
@@ -336,7 +379,7 @@ func (p *objectPlanner) entry(schema, at string, g postgresv1alpha1.ObjectGrantS
 	if len(g.Objects) == 0 {
 		return objectEntry{}, fmt.Errorf("%s: no objects given", at)
 	}
-	e := objectEntry{schema: schema, kind: ki, grantee: grantee, withGrantOption: g.WithGrantOption}
+	e := objectEntry{schema: schema, kind: ki, grantee: grantee, withGrantOption: g.WithGrantOption, columns: g.Columns}
 	for _, o := range g.Objects {
 		if o == selectAll {
 			if len(g.Objects) > 1 {
@@ -352,6 +395,29 @@ func (p *objectPlanner) entry(schema, at string, g postgresv1alpha1.ObjectGrantS
 		p.unsupported = append(p.unsupported, fmt.Sprintf("%s (%s): MAINTAIN", at, grantee))
 	}
 	return e, nil
+}
+
+// checkColumns checks the columns of an entry (the CRD does too; an entry
+// meant for some columns must never end up as a grant on the whole table).
+func checkColumns(g postgresv1alpha1.ObjectGrantSpec) error {
+	switch {
+	case g.Kind != postgresv1alpha1.ObjectGrantColumn && len(g.Columns) == 0:
+		return nil
+	case g.Kind != postgresv1alpha1.ObjectGrantColumn:
+		return errors.New("columns only apply to kind column")
+	case len(g.Columns) == 0:
+		return errors.New("kind column needs columns (for the whole table use kind table)")
+	case slices.Contains(g.Objects, selectAll):
+		return fmt.Errorf("columns need named tables: %q cannot be used in objects", selectAll)
+	case slices.Contains(g.Columns, selectAll) || slices.Contains(g.Columns, ""):
+		return errors.New("columns are named one by one: use kind table to grant on the whole table")
+	}
+	for _, p := range g.Privileges {
+		if !slices.Contains(postgres.ColumnPrivileges, p) {
+			return fmt.Errorf("invalid column privilege %q (allowed: %s)", p, strings.Join(postgres.ColumnPrivileges, ", "))
+		}
+	}
+	return nil
 }
 
 // group returns the group of the entry's schema and kind, creating it.
@@ -405,7 +471,31 @@ func (p *objectPlanner) list(ctx context.Context, g *objectGroup) {
 		p.tooMany = append(p.tooMany, fmt.Sprintf("schema %s has more than %d %ss", g.schema, maxObjectsPerKind, g.kind.api))
 	default:
 		g.objects = objects
+		p.listColumns(ctx, g)
 	}
+}
+
+// listColumns lists the columns the entries of g name, with one catalog
+// query (none when no entry names columns).
+func (p *objectPlanner) listColumns(ctx context.Context, g *objectGroup) {
+	var tables []int64
+	named := setOf(g.columnTables)
+	for _, o := range g.objects {
+		if named[o.Name] {
+			tables = append(tables, o.OID)
+		}
+	}
+	if len(tables) == 0 {
+		return
+	}
+	columns, err := p.pg.ListTableColumns(ctx, tables, slices.Compact(slices.Sorted(slices.Values(g.columnNames))))
+	if err != nil {
+		// Unknown, not absent: nothing of the group is granted or revoked.
+		g.failed = true
+		p.listErrs = append(p.listErrs, err)
+		return
+	}
+	g.columns = columns
 }
 
 // selected returns the objects of g the entry selects, and reports the
@@ -506,7 +596,27 @@ func (p *objectPlanner) add(ctx context.Context, e objectEntry, o postgres.Schem
 	if len(privs) == 0 {
 		return nil
 	}
-	t := objectTarget(e.kind.pg, e.schema, o.Identity, o.OID, e.grantee)
+	p.objects[objectKey(objectTarget(e.kind.pg, e.schema, o.Identity, o.OID, e.grantee))] = o
+	if len(e.columns) == 0 {
+		p.want(e, objectTarget(e.kind.pg, e.schema, o.Identity, o.OID, e.grantee), privs)
+		return nil
+	}
+	columns := p.groups[groupKey(e.schema, e.kind.pg)].columns[o.OID]
+	for _, name := range e.columns {
+		i := slices.IndexFunc(columns, func(c postgres.TableColumn) bool { return c.Name == name })
+		if i < 0 {
+			p.notFound = append(p.notFound, fmt.Sprintf("%s (%s): table %s has no column %q", e.field, e.grantee, o.Identity, name))
+			continue
+		}
+		t := columnTarget(e.schema, o.Identity, o.OID, name, columns[i].Number, e.grantee)
+		p.columns[columnKey(t)] = columns[i]
+		p.want(e, t, privs)
+	}
+	return nil
+}
+
+// want records that entry e grants privs on t.
+func (p *objectPlanner) want(e objectEntry, t grantTarget, privs []string) {
 	d := desiredGrant(t, privs, e.withGrantOption)
 	k := t.key()
 	if prev, ok := p.desired[k]; ok {
@@ -515,8 +625,6 @@ func (p *objectPlanner) add(ctx context.Context, e objectEntry, o postgres.Schem
 		p.byField[e.field] = append(p.byField[e.field], k)
 	}
 	p.desired[k] = d
-	p.objects[objectKey(t)] = o
-	return nil
 }
 
 // plan works out the desired grants of the managed schemas.
@@ -529,6 +637,10 @@ func (p *objectPlanner) plan(ctx context.Context, managedSchemas map[string]bool
 		g := p.group(e)
 		g.all = g.all || e.all
 		g.names = append(g.names, e.names...)
+		if len(e.columns) > 0 {
+			g.columnTables = append(g.columnTables, e.names...)
+			g.columnNames = append(g.columnNames, e.columns...)
+		}
 	}
 	for _, k := range p.order {
 		p.list(ctx, p.groups[k])
@@ -607,10 +719,18 @@ func validLedgerSchema(schema string) bool {
 	return schema != "" && !systemSchemaName(schema)
 }
 
-// objectLedger converts status.managedObjectGrants to ledger entries,
-// ignoring entries that cannot be pgop's.
-func objectLedger(managed []postgresv1alpha1.ManagedObjectGrant) []privilegeGrant {
-	out := make([]privilegeGrant, 0, len(managed))
+// objectLedger converts status.managedObjectGrants and
+// status.managedColumnGrants to ledger entries, ignoring entries that cannot
+// be pgop's.
+func objectLedger(managed []postgresv1alpha1.ManagedObjectGrant, columns []postgresv1alpha1.ManagedColumnGrant) []privilegeGrant {
+	out := make([]privilegeGrant, 0, len(managed)+len(columns))
+	for _, m := range columns {
+		if !validColumnLedgerEntry(m) {
+			continue
+		}
+		out = append(out, privilegeGrant{Target: columnTarget(m.Schema, m.Object, m.OID, m.Column, m.ColumnNumber, m.Role),
+			Privileges: m.Privileges, GrantOptions: m.GrantOptions})
+	}
 	for _, m := range managed {
 		ki, ok := objectKindOf(m.Kind)
 		if !ok || !validLedgerSchema(m.Schema) || m.Object == "" {
@@ -622,13 +742,24 @@ func objectLedger(managed []postgresv1alpha1.ManagedObjectGrant) []privilegeGran
 	return out
 }
 
-// objectLedgerStatus converts ledger entries to status.managedObjectGrants.
-func objectLedgerStatus(ledger []privilegeGrant) []postgresv1alpha1.ManagedObjectGrant {
-	if len(ledger) == 0 {
-		return nil
-	}
-	out := make([]postgresv1alpha1.ManagedObjectGrant, 0, len(ledger))
+// validColumnLedgerEntry reports whether a status.managedColumnGrants entry
+// can be one pgop recorded. Without a column number it would name the whole
+// table, without an OID no table.
+func validColumnLedgerEntry(m postgresv1alpha1.ManagedColumnGrant) bool {
+	return validLedgerSchema(m.Schema) && m.OID != 0 && m.ColumnNumber > 0
+}
+
+// objectLedgerStatus converts ledger entries to status.managedObjectGrants
+// and status.managedColumnGrants.
+func objectLedgerStatus(ledger []privilegeGrant) ([]postgresv1alpha1.ManagedObjectGrant, []postgresv1alpha1.ManagedColumnGrant) {
+	var out []postgresv1alpha1.ManagedObjectGrant
+	var columns []postgresv1alpha1.ManagedColumnGrant
 	for _, g := range ledger {
+		if t := g.Target; t.ColumnNumber != 0 {
+			columns = append(columns, postgresv1alpha1.ManagedColumnGrant{Schema: t.Schema, Object: t.Name, OID: t.OID,
+				Column: t.Column, ColumnNumber: t.ColumnNumber, Role: t.Grantee, Privileges: g.Privileges, GrantOptions: g.GrantOptions})
+			continue
+		}
 		ki, ok := objectKindOf(g.Target.Kind)
 		if !ok {
 			continue
@@ -639,21 +770,34 @@ func objectLedgerStatus(ledger []privilegeGrant) []postgresv1alpha1.ManagedObjec
 	slices.SortFunc(out, func(a, b postgresv1alpha1.ManagedObjectGrant) int {
 		return strings.Compare(string(a.Kind)+"|"+a.Object+"|"+a.Role, string(b.Kind)+"|"+b.Object+"|"+b.Role)
 	})
-	return out
+	slices.SortFunc(columns, func(a, b postgresv1alpha1.ManagedColumnGrant) int {
+		return cmp.Or(strings.Compare(a.Object, b.Object), cmp.Compare(a.OID, b.OID), cmp.Compare(a.ColumnNumber, b.ColumnNumber),
+			strings.Compare(a.Role, b.Role))
+	})
+	return out, columns
 }
 
-// objectGrantOps returns the engine ops for object grants. objects are the
-// listed objects (their ACLs answer held); oids maps grantees to role OIDs.
-func objectGrantOps(pg objectGrantClient, objects map[string]postgres.SchemaObject, oids map[string]int64) privilegeOps {
+// objectGrantOps returns the engine ops for object grants. objects and
+// columns are the listed ones (their ACLs answer held); oids maps grantees to
+// role OIDs.
+func objectGrantOps(pg objectGrantClient, objects map[string]postgres.SchemaObject, columns map[string]postgres.TableColumn,
+	oids map[string]int64) privilegeOps {
 	roleIsGone := roleGone(pg)
 	return privilegeOps{
 		held: func(_ context.Context, t grantTarget) ([]string, []string, error) {
-			o, ok := objects[objectKey(t)]
-			if !ok {
-				return nil, nil, nil
-			}
 			oid, known := oids[t.Grantee]
 			if !postgres.IsPublic(t.Grantee) && !known {
+				return nil, nil, nil
+			}
+			// Only what is held on the column itself counts for a column, not
+			// what the grantee holds on the whole table: the two are tracked
+			// apart, so either can go without the other.
+			if t.ColumnNumber != 0 {
+				privs, grantable := columns[columnKey(t)].Held(oid)
+				return privs, grantable, nil
+			}
+			o, ok := objects[objectKey(t)]
+			if !ok {
 				return nil, nil, nil
 			}
 			privs, grantable := o.Held(oid)
@@ -663,14 +807,22 @@ func objectGrantOps(pg objectGrantClient, objects map[string]postgres.SchemaObje
 			// The OID the owner rules were checked on: a name that now stands
 			// for another object is not granted on.
 			oid := objects[objectKey(t)].OID
-			err := pg.GrantOnSchemaObject(ctx, postgres.SchemaObjectKind(t.Kind), t.Schema, t.Name, oid, t.Grantee,
-				privileges, withGrantOption)
+			var err error
+			if t.ColumnNumber != 0 {
+				err = pg.GrantOnTableColumn(ctx, t.Schema, t.Name, oid, t.Column, t.ColumnNumber, t.Grantee, privileges, withGrantOption)
+			} else {
+				err = pg.GrantOnSchemaObject(ctx, postgres.SchemaObjectKind(t.Kind), t.Schema, t.Name, oid, t.Grantee,
+					privileges, withGrantOption)
+			}
 			if errors.Is(err, postgres.ErrObjectGone) {
 				return nil // dropped meanwhile: forgotten on the next reconcile
 			}
 			return err
 		},
 		revoke: func(ctx context.Context, t grantTarget, privileges []string, mode postgres.RevokeMode) error {
+			if t.ColumnNumber != 0 {
+				return pg.RevokeOnTableColumn(ctx, t.OID, t.ColumnNumber, t.Grantee, privileges, mode)
+			}
 			return pg.RevokeOnSchemaObject(ctx, postgres.SchemaObjectKind(t.Kind), t.Schema, t.Name, t.OID, t.Grantee,
 				privileges, mode)
 		},
@@ -681,6 +833,10 @@ func objectGrantOps(pg objectGrantClient, objects map[string]postgres.SchemaObje
 			// Looked up by OID when recorded: a renamed object is still there,
 			// a dropped one is gone even if another took its name.
 			_, found, err := pg.ResolveSchemaObject(ctx, postgres.SchemaObjectKind(t.Kind), t.Schema, t.Name, t.OID)
+			if err != nil || !found || t.ColumnNumber == 0 {
+				return !found, err
+			}
+			_, found, err = pg.ResolveTableColumn(ctx, t.OID, t.ColumnNumber)
 			return !found, err
 		},
 	}
@@ -702,14 +858,15 @@ func granteeOIDs(ctx context.Context, pg objectGrantClient, desired []privilegeG
 
 // reconcileObjectGrants brings the privileges on schema objects to the state
 // declared by spec.schemas[].objectGrants and records what pgop added in
-// database.Status.ManagedObjectGrants and the counts in
+// database.Status.ManagedObjectGrants and ManagedColumnGrants and the counts in
 // database.Status.ObjectGrants (the caller persists the status).
 // managedSchemas are the schemas the Database manages (see reconcileSchemas).
 func reconcileObjectGrants(ctx context.Context, pg objectGrantClient, database *postgresv1alpha1.Database,
 	managedSchemas map[string]bool, serverVersion int, checker *granteeChecker, save statusSaver) error {
 	p := &objectPlanner{pg: pg, database: database, checker: checker, serverVersion: serverVersion,
 		groups: map[string]*objectGroup{}, stats: map[string]*objectStats{},
-		desired: map[string]privilegeGrant{}, objects: map[string]postgres.SchemaObject{}, byField: map[string][]string{}}
+		desired: map[string]privilegeGrant{}, objects: map[string]postgres.SchemaObject{},
+		columns: map[string]postgres.TableColumn{}, byField: map[string][]string{}}
 	if err := p.plan(ctx, managedSchemas); err != nil {
 		return err
 	}
@@ -717,12 +874,12 @@ func reconcileObjectGrants(ctx context.Context, pg objectGrantClient, database *
 	if err != nil {
 		return err
 	}
-	withKept := func(ledger []privilegeGrant) []postgresv1alpha1.ManagedObjectGrant {
+	record := func(ledger []privilegeGrant) {
 		m := map[string]privilegeGrant{}
 		for _, g := range slices.Concat(ledger, kept) {
 			m[g.key()] = g
 		}
-		return objectLedgerStatus(sortedGrants(m))
+		database.Status.ManagedObjectGrants, database.Status.ManagedColumnGrants = objectLedgerStatus(sortedGrants(m))
 	}
 
 	held := &grantFilter{checker: checker}
@@ -753,27 +910,27 @@ func reconcileObjectGrants(ctx context.Context, pg objectGrantClient, database *
 			return err
 		}
 		persist := func(ctx context.Context, ledger []privilegeGrant) error {
-			database.Status.ManagedObjectGrants = withKept(refreshIdentities(ledger, desired))
+			record(refreshIdentities(ledger, desired))
 			if save == nil {
 				return nil
 			}
 			return save(ctx)
 		}
-		after, err := applyPrivilegeGrants(ctx, desired, managed, objectGrantOps(pg, p.objects, oids),
+		after, err := applyPrivilegeGrants(ctx, desired, managed, objectGrantOps(pg, p.objects, p.columns, oids),
 			max(objectGrantLedgerLimit-ledgerLimit(len(kept)), 1), persist)
-		database.Status.ManagedObjectGrants = withKept(refreshIdentities(after, desired))
+		record(refreshIdentities(after, desired))
 		errs = append([]error{err}, errs...)
 	}
 	return errors.Join(append(errs, held.err())...)
 }
 
-// splitLedger splits status.managedObjectGrants into the entries to leave
+// splitLedger splits status.managedObjectGrants and managedColumnGrants into the entries to leave
 // alone (kept) and those the engine reconciles (managed). Entries of groups
 // that could not be listed are kept, since their objects are unknown, unless
 // the grantee policy no longer allows the grantee: what pgop granted a
 // refused, missing or paused grantee is always revoked.
 func (p *objectPlanner) splitLedger(ctx context.Context) (kept, managed []privilegeGrant, err error) {
-	for _, g := range objectLedger(p.database.Status.ManagedObjectGrants) {
+	for _, g := range objectLedger(p.database.Status.ManagedObjectGrants, p.database.Status.ManagedColumnGrants) {
 		gr := p.groups[groupKey(g.Target.Schema, postgres.SchemaObjectKind(g.Target.Kind))]
 		if gr == nil || !gr.failed {
 			managed = append(managed, g)
@@ -793,7 +950,7 @@ func (p *objectPlanner) splitLedger(ctx context.Context) (kept, managed []privil
 }
 
 // refreshIdentities sets the identity of ledger entries to the current one
-// of the desired grant with the same key (an object renamed since pgop
+// of the desired grant with the same key (an object or column renamed since pgop
 // recorded it keeps its entry, found by OID).
 func refreshIdentities(ledger, desired []privilegeGrant) []privilegeGrant {
 	names := make(map[string]grantTarget, len(desired))
@@ -802,16 +959,19 @@ func refreshIdentities(ledger, desired []privilegeGrant) []privilegeGrant {
 	}
 	for i, g := range ledger {
 		if t, ok := names[g.key()]; ok {
-			ledger[i].Target.Name, ledger[i].Target.Schema = t.Name, t.Schema
+			ledger[i].Target.Name, ledger[i].Target.Schema, ledger[i].Target.Column = t.Name, t.Schema, t.Column
 		}
 	}
 	return ledger
 }
 
-// ledgerEntryBytes estimates the size of one status.managedObjectGrants
-// entry in JSON.
+// ledgerEntryBytes estimates the size of one status.managedObjectGrants or
+// status.managedColumnGrants entry in JSON.
 func ledgerEntryBytes(g privilegeGrant) int {
 	n := 96 + len(g.Target.Schema) + len(g.Target.Name) + len(g.Target.Grantee)
+	if g.Target.ColumnNumber != 0 {
+		n += 32 + len(g.Target.Column)
+	}
 	for _, p := range slices.Concat(g.Privileges, g.GrantOptions) {
 		n += len(p) + 3
 	}
@@ -1118,7 +1278,8 @@ func reconcileDefaultPrivileges(ctx context.Context, pg objectGrantClient, datab
 // hasObjectAccess reports whether the Database declares or tracks object
 // grants or default privileges.
 func hasObjectAccess(database *postgresv1alpha1.Database) bool {
-	if len(database.Status.ManagedObjectGrants) > 0 || len(database.Status.ManagedDefaultPrivileges) > 0 {
+	if len(database.Status.ManagedObjectGrants) > 0 || len(database.Status.ManagedColumnGrants) > 0 ||
+		len(database.Status.ManagedDefaultPrivileges) > 0 {
 		return true
 	}
 	return slices.ContainsFunc(database.Spec.Schemas, func(s postgresv1alpha1.SchemaSpec) bool {

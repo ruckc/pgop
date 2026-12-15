@@ -526,9 +526,9 @@ revokes:
   (granted by a Database's [`extensions[].grants`](databases.md#grants-on-extension-objects)),
   in every database, and
 - the [object grants and default privileges](databases.md#object-grants) the
-  Databases of the Cluster recorded for the role (`status.managedObjectGrants`
-  and `status.managedDefaultPrivileges`), in each such database: the
-  privileges pgop granted the role on tables, sequences, functions and types,
+  Databases of the Cluster recorded for the role (`status.managedObjectGrants`,
+  `status.managedColumnGrants` and `status.managedDefaultPrivileges`), in each such database: the
+  privileges pgop granted the role on tables (and their columns), sequences, functions and types,
   the default privileges pgop set for the role (as `forRole`) or to it (as
   grantee), and the privileges default privileges to the role (recorded in a
   ledger, or still declared in a Database's spec, also when the Database

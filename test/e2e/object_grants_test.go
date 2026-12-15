@@ -216,6 +216,24 @@ spec:
 				5*time.Second).Should(Succeed())
 		})
 
+		It("grants on single columns and narrows a table grant to them", func() {
+			column := func(g Gomega, name string) bool {
+				return query(g, `SELECT has_column_privilege('og_app', 'app.u1', '`+name+`', 'SELECT')`) == "t"
+			}
+			mustSQL(`SET ROLE og_owner; CREATE TABLE app.u1 (id int, login text, secret text)`)
+			setSchema(`[{"role":"og_app","kind":"table","objects":["u1"],"privileges":["SELECT"]}]`, `[]`)
+			Eventually(func(g Gomega) { g.Expect(column(g, "secret")).To(BeTrue()) }).Should(Succeed())
+
+			setSchema(`[{"role":"og_app","kind":"column","objects":["u1"],"columns":["id","login"],"privileges":["SELECT"]}]`, `[]`)
+			Eventually(func(g Gomega) {
+				g.Expect(column(g, "secret")).To(BeFalse())
+				g.Expect(column(g, "id")).To(BeTrue())
+				g.Expect(column(g, "login")).To(BeTrue())
+				g.Expect(jsonpath(g, dbRes, "{.status.managedColumnGrants[*].column}")).To(Equal("id login"))
+			}).Should(Succeed())
+			waitReady()
+		})
+
 		It("refuses grantees outside the grantee policy and named objects of untrusted owners", func() {
 			setSchema(`[{"role":"og_outsider","kind":"table","objects":["t1"],"privileges":["SELECT"]}]`, `[]`)
 			Eventually(func(g Gomega) { g.Expect(jsonpath(g, dbRes, reason)).To(Equal("GranteeNotAllowed")) }).Should(Succeed())
@@ -233,6 +251,7 @@ spec:
 
 		It("lets a Role holding object grants and default privileges be deleted", func() {
 			setSchema(`[{"role":"og_app","kind":"table","objects":["*"],"privileges":["SELECT"],"withGrantOption":true},`+
+				`{"role":"og_app","kind":"column","objects":["u1"],"columns":["id"],"privileges":["UPDATE"]},`+
 				`{"role":"og_app","kind":"function","objects":["f"],"privileges":["EXECUTE"]}]`,
 				`[{"forRole":"og_migrator","role":"og_app","kind":"table","privileges":["SELECT"]}]`)
 			waitReady()
