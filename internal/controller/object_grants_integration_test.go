@@ -679,6 +679,8 @@ WHERE a.attrelid = 'app.users'::regclass AND a.attname = 'login'`); got != want 
 		}
 	}
 
+	ogITOddDependents(it, cols(nil, sel), column)
+
 	t.Log("what was passed on for the whole table with a grant option given by hand still holds the revoke up")
 	it.setGrants(cols(nil, sel))
 	it.mustReconcile()
@@ -687,4 +689,60 @@ WHERE a.attrelid = 'app.users'::regclass AND a.attname = 'login'`); got != want 
 	it.setGrants()
 	it.wantReason(ReasonRevokeSkipped)
 	it.exec(`REVOKE SELECT ON app.users FROM ` + ogApp + ` CASCADE; REVOKE USAGE ON SCHEMA app FROM ` + ogApp)
+}
+
+// ogITOddDependents checks dependents whose names look like keywords, a
+// grantor that became a superuser, and one that cannot be restored.
+func ogITOddDependents(it *ogIT, table, column postgresv1alpha1.ObjectGrantSpec) {
+	t := it.t
+	const odd = `"PUBLIC", "None"`
+	acl := func() string {
+		return it.query(`SELECT attacl::text FROM pg_attribute WHERE attrelid = 'app.users'::regclass AND attname = 'login'`)
+	}
+	it.exec(`CREATE ROLE "PUBLIC"; CREATE ROLE "None"; GRANT USAGE ON SCHEMA app TO ` + ogApp + `, ` + ogMigrator)
+	defer it.exec(`DROP ROLE ` + odd)
+	setup := func() {
+		it.setGrants(table, column)
+		it.mustReconcile()
+		it.as(ogApp, `GRANT SELECT (login, secret) ON app.users TO `+odd+`; GRANT SELECT (login) ON app.users TO `+
+			ogMigrator+` WITH GRANT OPTION`)
+		it.as(ogMigrator, `GRANT SELECT (login) ON app.users TO `+ogOutsider)
+	}
+	column.Columns = []string{cgtLogin, "secret"}
+
+	t.Log("roles named PUBLIC and None are roles; grants through a superuser are not doubled")
+	setup()
+	it.exec(`ALTER ROLE ` + ogMigrator + ` SUPERUSER`)
+	before := acl()
+	it.setGrants(column)
+	it.mustReconcile()
+	it.exec(`ALTER ROLE ` + ogMigrator + ` NOSUPERUSER`)
+	if got := it.query(`SELECT count(*) FROM aclexplode('` + before + `'::aclitem[]) b FULL JOIN (SELECT x.* FROM pg_attribute a,
+  aclexplode(a.attacl) x WHERE a.attrelid = 'app.users'::regclass AND a.attname = 'login') n USING (grantor, grantee, privilege_type, is_grantable)
+WHERE b IS NULL OR n IS NULL`); got != "0" {
+		t.Fatalf("column ACL was %s, is %s", before, acl())
+	}
+
+	t.Log("the revoke stands when something passed on cannot be granted back")
+	setup()
+	it.exec(`CREATE FUNCTION app.no_migrator() RETURNS event_trigger LANGUAGE plpgsql AS
+  'BEGIN IF current_user = ''` + ogMigrator + `'' THEN RAISE EXCEPTION ''not allowed''; END IF; END';
+GRANT EXECUTE ON FUNCTION app.no_migrator() TO PUBLIC; CREATE EVENT TRIGGER no_migrator ON ddl_command_end EXECUTE FUNCTION app.no_migrator()`)
+	it.setGrants(column)
+	err := it.reconcile()
+	it.exec(`DROP EVENT TRIGGER no_migrator; DROP FUNCTION app.no_migrator()`)
+	if err == nil || !strings.Contains(err.Error(), "could not be kept") || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("want the grant that was not restored reported, got %v", err)
+	}
+	if it.has("has_table_privilege", "app.users", postgres.PrivilegeSelect) || !strings.Contains(acl(), ogMigrator+"=r*/") ||
+		strings.Contains(acl(), ogOutsider) {
+		t.Fatalf("table not revoked, or wrong columns: %s", acl())
+	}
+	it.mustReconcile()
+	if len(it.database.Status.ManagedObjectGrants) != 0 {
+		t.Fatalf("ledger: %v", it.ledger())
+	}
+	it.setGrants()
+	it.mustReconcile()
+	it.exec(`REVOKE USAGE ON SCHEMA app FROM ` + ogApp + `, ` + ogMigrator)
 }

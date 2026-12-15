@@ -636,7 +636,8 @@ role is fine: it runs as that role.
   from the role. When pgop revokes a privilege on a table it puts the column
   privileges the role held there back in the same transaction, along with what
   the role passed on from them. Passing a column privilege on therefore does
-  not hold up revoking the whole table.
+  not hold up revoking the whole table. If something passed on cannot be put
+  back, the revoke stands and the error is reported.
 - The two ledgers together hold at most 4096 entries (one per object, or
   column, and grantee) and about 512 KiB. A change that would exceed either grants nothing new
   (`TooManyGrants`); revokes still run. For large schemas, grant to one
