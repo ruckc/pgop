@@ -62,6 +62,9 @@ type fakeObjectClient struct {
 	sigErr   map[string]bool                     // signatures the server cannot parse
 	defaults map[string][]string                 // forRole|schema|kind|grantee -> privileges
 	listed   int                                 // ListSchemaObjects calls
+	// columns are the columns of tables by table OID; columnsErr fails listing them.
+	columns    map[int64][]*postgres.TableColumn
+	columnsErr error
 }
 
 func newFakeObjectClient() *fakeObjectClient {
@@ -74,9 +77,83 @@ func newFakeObjectClient() *fakeObjectClient {
 		oids: map[string]int64{grantTestRole: 100, ogtDBOwner: 101, ogtDeclared: 102, ogtManaged: 103, ogtOutsider: 104,
 			ogtSuper: 105, ogtOperator: 10, grantTestOther: 106},
 		objects: map[string][]*postgres.SchemaObject{}, sigs: map[string]int64{}, sigErr: map[string]bool{},
-		defaults: map[string][]string{},
+		defaults: map[string][]string{}, columns: map[int64][]*postgres.TableColumn{},
 	}
 	return f
+}
+
+// addColumns gives the table identity columns, numbered from 1.
+func (f *fakeObjectClient) addColumns(identity string, names ...string) {
+	o := f.find(postgres.SchemaTable, ogtSchema, identity)
+	for _, n := range names {
+		f.columns[o.OID] = append(f.columns[o.OID], &postgres.TableColumn{Number: int32(len(f.columns[o.OID]) + 1), Name: n,
+			OwnerOID: o.OwnerOID})
+	}
+}
+
+func (f *fakeObjectClient) column(table int64, number int32) *postgres.TableColumn {
+	for _, c := range f.columns[table] {
+		if c.Number == number {
+			return c
+		}
+	}
+	return nil
+}
+
+func (f *fakeObjectClient) ListTableColumns(_ context.Context, tables []int64, names []string) (map[int64][]postgres.TableColumn, error) {
+	if f.columnsErr != nil {
+		return nil, f.columnsErr
+	}
+	out := map[int64][]postgres.TableColumn{}
+	for _, t := range tables {
+		for _, c := range f.columns[t] {
+			if slices.Contains(names, c.Name) {
+				cp := *c
+				cp.ACL = slices.Clone(c.ACL)
+				out[t] = append(out[t], cp)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeObjectClient) ResolveTableColumn(_ context.Context, table int64, number int32) (string, bool, error) {
+	if c := f.column(table, number); c != nil {
+		return c.Name, true, nil
+	}
+	return "", false, nil
+}
+
+func (f *fakeObjectClient) GrantOnTableColumn(_ context.Context, _, identity string, table int64, column string, number int32,
+	grantee string, privileges []string, withGrantOption bool) error {
+	if err := f.record(fmt.Sprintf("grant %s (%s) on %s to %s wgo=%t", strings.Join(privileges, ","), column, identity, grantee,
+		withGrantOption)); err != nil {
+		return err
+	}
+	c := f.column(table, number)
+	if c == nil || c.Name != column {
+		return postgres.ErrObjectGone
+	}
+	for _, p := range privileges {
+		c.ACL = append(c.ACL, postgres.ACLItem{Grantee: f.oids[grantee], Privilege: p, Grantable: withGrantOption})
+	}
+	return nil
+}
+
+func (f *fakeObjectClient) RevokeOnTableColumn(_ context.Context, table int64, number int32, grantee string, privileges []string,
+	mode postgres.RevokeMode) error {
+	c := f.column(table, number)
+	if c == nil {
+		return f.record(fmt.Sprintf("revoke on missing column %d.%d", table, number))
+	}
+	if err := f.record(fmt.Sprintf("revoke %s (%s) on %d from %s optionOnly=%t cascade=%t", strings.Join(privileges, ","), c.Name,
+		table, grantee, mode.GrantOptionOnly, mode.Cascade)); err != nil {
+		return err
+	}
+	c.ACL = slices.DeleteFunc(c.ACL, func(a postgres.ACLItem) bool {
+		return a.Grantee == f.oids[grantee] && slices.Contains(privileges, a.Privilege) && !mode.GrantOptionOnly
+	})
+	return nil
 }
 
 // add adds an object of kind owned by owner to the schema sales.
@@ -690,7 +767,19 @@ var _ = Describe("Object grant helpers", func() {
 	It("round-trips the ledgers through the status", func() {
 		obj := []postgresv1alpha1.ManagedObjectGrant{{Schema: ogtSchema, Kind: postgresv1alpha1.ObjectGrantProcedure, Object: "sales.p()",
 			Role: grantTestRole, Privileges: []string{postgres.PrivilegeExecute}, GrantOptions: []string{postgres.PrivilegeExecute}}}
-		Expect(objectLedgerStatus(objectLedger(obj))).To(Equal(obj))
+		col := []postgresv1alpha1.ManagedColumnGrant{{Schema: ogtSchema, Object: ogtT1, OID: 7, Column: "id", ColumnNumber: 2,
+			Role: grantTestRole, Privileges: []string{postgres.PrivilegeSelect}, GrantOptions: []string{postgres.PrivilegeSelect}}}
+		gotObj, gotCol := objectLedgerStatus(objectLedger(obj, col))
+		Expect(gotObj).To(Equal(obj))
+		Expect(gotCol).To(Equal(col))
+		By("never reading a column entry without its numbers as a grant on the table")
+		for _, broken := range []postgresv1alpha1.ManagedColumnGrant{
+			{Schema: ogtSchema, Object: ogtT1, OID: 7, Column: "id", Role: grantTestRole, Privileges: []string{postgres.PrivilegeSelect}},
+			{Schema: ogtSchema, Object: ogtT1, ColumnNumber: 2, Role: grantTestRole, Privileges: []string{postgres.PrivilegeSelect}},
+			{Schema: extTestPgCatalog, Object: ogtT1, OID: 7, ColumnNumber: 2, Role: grantTestRole, Privileges: []string{postgres.PrivilegeSelect}},
+		} {
+			Expect(objectLedger(nil, []postgresv1alpha1.ManagedColumnGrant{broken})).To(BeEmpty())
+		}
 		def := []postgresv1alpha1.ManagedDefaultPrivilege{{Schema: ogtSchema, ForRole: ogtManaged, Kind: postgresv1alpha1.DefaultPrivilegeType,
 			Role: postgres.PublicGrantee, Privileges: []string{postgres.PrivilegeUsage}}}
 		Expect(defaultLedgerStatus(defaultLedger(def))).To(Equal(def))
@@ -716,6 +805,7 @@ var _ = Describe("Object grant helpers", func() {
 		f.add(postgres.SchemaTable, "x1", "sales.x1", ogtDBOwner, func(o *postgres.SchemaObject) {
 			o.ACL = []postgres.ACLItem{{Grantee: 100, Privilege: postgres.PrivilegeSelect}}
 		})
+		f.addColumns("sales.x1", "id")
 		cluster := &postgresv1alpha1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "c", UID: ogtUID}}
 		db := postgresv1alpha1.Database{
 			Spec: postgresv1alpha1.DatabaseSpec{ClusterRef: postgresv1alpha1.ClusterReference{Name: "c"}},
@@ -724,6 +814,12 @@ var _ = Describe("Object grant helpers", func() {
 					{Schema: ogtSchema, Kind: postgresv1alpha1.ObjectGrantTable, Object: ogtT1, Role: grantTestRole,
 						Privileges: []string{postgres.PrivilegeSelect}, GrantOptions: []string{postgres.PrivilegeUpdate}},
 					{Schema: "pg_catalog", Kind: postgresv1alpha1.ObjectGrantTable, Object: "pg_catalog.pg_authid", Role: grantTestRole,
+						Privileges: []string{postgres.PrivilegeSelect}},
+				},
+				ManagedColumnGrants: []postgresv1alpha1.ManagedColumnGrant{
+					{Schema: ogtSchema, Object: "sales.x1", OID: 1002, Column: "id", ColumnNumber: 1, Role: grantTestRole,
+						Privileges: []string{postgres.PrivilegeSelect}, GrantOptions: []string{postgres.PrivilegeSelect}},
+					{Schema: ogtSchema, Object: "sales.x1", OID: 1002, Column: "id", ColumnNumber: 1, Role: "another",
 						Privileges: []string{postgres.PrivilegeSelect}},
 				},
 				ManagedDefaultPrivileges: []postgresv1alpha1.ManagedDefaultPrivilege{{Schema: ogtSchema, ForRole: ogtManaged,
@@ -736,6 +832,7 @@ var _ = Describe("Object grant helpers", func() {
 		Expect(recorded["d"].objects).To(HaveLen(1), "entries in system schemas are ignored")
 		Expect(revokeRecordedObjectAccess(context.Background(), f, grantTestRole, recorded["d"])).To(Succeed())
 		Expect(f.calls).To(Equal([]string{
+			"revoke SELECT (id) on 1002 from app optionOnly=false cascade=true",
 			"revoke SELECT on table sales.t1 from app optionOnly=false",
 			"revoke UPDATE on table sales.t1 from app optionOnly=true",
 			"default revoke SELECT on tables in sales for migrator from app cascade=true",

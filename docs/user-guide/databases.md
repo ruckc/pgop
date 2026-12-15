@@ -493,6 +493,11 @@ spec:
           kind: type
           objects: [mood]
           privileges: [USAGE]
+        - role: directory_sync
+          kind: table
+          objects: [users]
+          columns: [id, login]         # only these columns, not the whole table
+          privileges: [SELECT]
 ```
 
 ### Selecting objects
@@ -522,6 +527,41 @@ spec:
 - A named object that does not exist (yet) is reported with reason
   `ObjectNotFound` and retried; the other grants are still applied.
 - pgop reads each kind of each schema with one catalog query per reconcile.
+
+### Granting on columns
+
+`columns` limits an entry of kind `table` to some columns of the tables it
+names (`GRANT SELECT (id, login) ON app.users TO ...`). The grantee can read
+`SELECT id, login FROM app.users`, but not `SELECT *` or any other column.
+
+- The privileges are the ones PostgreSQL has on columns: `SELECT`, `INSERT`,
+  `UPDATE` and `REFERENCES` (not `ALL`). Name the tables (`"*"` is not
+  accepted) and at most 64 columns, as PostgreSQL stores their names. To give
+  different columns on different tables, or different privileges per column,
+  use several entries; entries for the same role and column add up.
+- **A column grant only adds access.** It does not hide columns from a role
+  that can read the whole table some other way: another entry without
+  `columns`, a `"*"` entry, default privileges, a grant to `PUBLIC`, a role it
+  is a member of, or a `GRANT` made by hand. Columns limit what is read, not
+  which rows: for that, use a view or row-level security.
+- Every named table must have every column. A missing one is reported with
+  reason `ObjectNotFound` and retried; the other columns are granted on. System
+  columns (`ctid`, ...) count as missing.
+- Changing an entry from the whole table to some columns grants the columns
+  before it revokes the table, so the grantee keeps reading the columns that
+  remain.
+- To grant on the whole table, leave `columns` out. An empty list is rejected
+  by the API server. A null (for example a blank value from a template) makes
+  the Database `Available=False` and no object grant of that Database changes
+  until it is fixed; pgop never reads it as the whole table.
+
+!!! warning "`columns` needs the CRD and the operator of the release that added it"
+    An older CRD drops the field (kubectl reports an unknown field, other
+    tools may only warn) and an older operator ignores it: either way the
+    entry becomes a grant on the **whole table**. Upgrade the CRDs and the
+    operator before you use `columns`, and remove the entries that use it
+    before you go back to an older release. See the
+    [upgrade notes](../upgrading.md).
 
 ### Which objects pgop grants on
 
@@ -596,8 +636,16 @@ role is fine: it runs as that role.
   recorded name is updated), and the revoke reaches it wherever it is now. A
   dropped object is forgotten; a new object created under the same name is
   another object, with an entry of its own.
-- The ledger holds at most 4096 entries (one per object and grantee) and
-  about 512 KiB. A change that would exceed either grants nothing new
+- `status.managedColumnGrants` records the same **per column and grantee** for
+  entries with `columns`. A column is followed by its number in the table: after
+  a rename the privileges pgop added to it are revoked, unless the entry names
+  the new name too.
+- In PostgreSQL, `REVOKE SELECT ON t` also takes `SELECT` on every column of `t`
+  from the role. When pgop revokes a privilege on a table it puts the column
+  privileges the role held there back in the same transaction, whoever granted
+  them.
+- The two ledgers together hold at most 4096 entries (one per object, or
+  column, and grantee) and about 512 KiB. A change that would exceed either grants nothing new
   (`TooManyGrants`); revokes still run. For large schemas, grant to one
   group role and make the application roles members of it.
 - `status.objectGrants[].granted` counts the objects with a grant to an
@@ -606,7 +654,6 @@ role is fine: it runs as that role.
 - Grantees follow the [grantee policy](#grantee-policy); grants to a Role
   being deleted are paused and revoked (see
   [Roles: deletion](roles.md#deletion)).
-- Column privileges (`GRANT SELECT (col) ON ...`) are not supported.
 
 ## Default Privileges
 

@@ -87,6 +87,12 @@ type grantTarget struct {
 	// Name in the key: an object keeps its entry when it is renamed, and an
 	// object dropped and created again under the same name gets a new one.
 	OID int64
+	// ColumnNumber is, for grants on a column of a table, the column's
+	// number (pg_attribute.attnum), 0 for grants on the whole object. It is
+	// part of the key: a column keeps its entry when it is renamed. Column is
+	// its name, which is data.
+	ColumnNumber int32
+	Column       string
 }
 
 // key returns the target's stable, unambiguous ledger key.
@@ -94,6 +100,9 @@ func (t grantTarget) key() string {
 	name := strconv.Quote(t.Name)
 	if t.OID != 0 {
 		name = "#" + strconv.FormatInt(t.OID, 10)
+	}
+	if t.ColumnNumber != 0 {
+		name += "." + strconv.FormatInt(int64(t.ColumnNumber), 10)
 	}
 	k := string(t.Kind) + "|" + name + "|" + strconv.Quote(t.Grantee)
 	if t.ForRole != "" {
@@ -110,6 +119,9 @@ func (t grantTarget) object() postgres.PrivilegeObject {
 func (t grantTarget) String() string {
 	if t.ForRole != "" {
 		return fmt.Sprintf("%s in schema %q for role %q to %s", strings.ToLower(string(t.Kind)), t.Name, t.ForRole, t.Grantee)
+	}
+	if t.ColumnNumber != 0 {
+		return fmt.Sprintf("column %q of %s to %s", t.Column, t.object(), t.Grantee)
 	}
 	return fmt.Sprintf("%s to %s", t.object(), t.Grantee)
 }

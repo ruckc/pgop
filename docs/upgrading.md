@@ -125,7 +125,24 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
-## Unreleased: pgBackRest 2.60.1, distroless operator image
+## Unreleased: column grants
+
+- New, opt-in: `Database.spec.schemas[].objectGrants[].columns` grants on some
+  columns of a table instead of the whole table. See
+  [Databases → Granting on columns](user-guide/databases.md#granting-on-columns).
+- **Upgrade the CRDs and the operator before you use `columns`.** An older CRD
+  drops the field and an older operator ignores it, and both leave a grant on
+  the whole table.
+- **Before you go back to an older release**, remove the entries that use
+  `columns` and wait until `status.managedColumnGrants` is empty. An older
+  operator would grant on the whole tables, and it does not revoke the column
+  privileges.
+- Revoking a privilege on a table no longer takes the role's column
+  privileges granted outside pgop with it (PostgreSQL does that). One that is
+  left on a role can now hold up deleting its Role (`RoleDropBlocked`), as
+  every other privilege granted outside pgop does.
+
+## v1.3.0: pgBackRest 2.60.1, distroless operator image
 
 - **Clusters with physical backups restart once.** The operator moves to
   pgBackRest 2.60.1 (from 2.59.3). It now uses the

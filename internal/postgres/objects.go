@@ -64,6 +64,10 @@ var SchemaObjectPrivileges = map[SchemaObjectKind][]string{
 	SchemaType:      {PrivilegeUsage},
 }
 
+// ColumnPrivileges are the privileges PostgreSQL has on single columns of a
+// table (ALL is not accepted).
+var ColumnPrivileges = []string{PrivilegeSelect, PrivilegeInsert, PrivilegeUpdate, PrivilegeReferences}
+
 // ACLItem is one privilege an object's ACL gives a grantee, granted by the
 // object's owner.
 type ACLItem struct {
@@ -107,12 +111,16 @@ type SchemaObject struct {
 // holds directly on the object from its owner, and those it may grant
 // (the owner may grant all of its own privileges), both sorted.
 func (o SchemaObject) Held(grantee int64) (privileges, grantable []string) {
-	for _, a := range o.ACL {
+	return heldIn(o.ACL, o.OwnerOID, grantee)
+}
+
+func heldIn(acl []ACLItem, owner, grantee int64) (privileges, grantable []string) {
+	for _, a := range acl {
 		if a.Grantee != grantee {
 			continue
 		}
 		privileges = append(privileges, a.Privilege)
-		if a.Grantable || a.Grantee == o.OwnerOID {
+		if a.Grantable || a.Grantee == owner {
 			grantable = append(grantable, a.Privilege)
 		}
 	}
@@ -130,6 +138,24 @@ func aclColumns(acl, defaultKind, owner string) string {
   FROM pg_catalog.aclexplode(COALESCE(` + acl + `, pg_catalog.acldefault('` + defaultKind + `', ` + owner + `))) a WHERE a.grantor = ` + owner + `),
 (SELECT pg_catalog.array_agg(a.is_grantable ORDER BY a.grantee, a.privilege_type)
   FROM pg_catalog.aclexplode(COALESCE(` + acl + `, pg_catalog.acldefault('` + defaultKind + `', ` + owner + `))) a WHERE a.grantor = ` + owner + `)`
+}
+
+// aclArrays receives the columns aclColumns renders.
+type aclArrays struct {
+	grantees   []int64
+	privileges []string
+	grantable  []bool
+}
+
+func (a aclArrays) items() ([]ACLItem, error) {
+	if len(a.grantees) != len(a.privileges) || len(a.grantees) != len(a.grantable) {
+		return nil, errors.New("inconsistent ACL")
+	}
+	var out []ACLItem
+	for i := range a.grantees {
+		out = append(out, ACLItem{Grantee: a.grantees[i], Privilege: a.privileges[i], Grantable: a.grantable[i]})
+	}
+	return out, nil
 }
 
 // extensionOf renders the extension an object of catalog class belongs to.
@@ -220,19 +246,14 @@ func (c *Client) ListSchemaObjects(ctx context.Context, schema string, kind Sche
 	var out []SchemaObject
 	for rows.Next() {
 		var o SchemaObject
-		var grantees []int64
-		var privileges []string
-		var grantable []bool
+		var acl aclArrays
 		if err := rows.Scan(&o.OID, &o.Identity, &o.Name, &o.Owner, &o.OwnerOID, &o.OwnerSuperuser, &o.OwnerIsSessionUser,
 			&o.Extension, &o.SecurityDefiner, &o.Language, &o.SubKind,
-			pq.Array(&grantees), pq.Array(&privileges), pq.Array(&grantable)); err != nil {
+			pq.Array(&acl.grantees), pq.Array(&acl.privileges), pq.Array(&acl.grantable)); err != nil {
 			return nil, fmt.Errorf("failed to scan schema object: %w", err)
 		}
-		if len(grantees) != len(privileges) || len(grantees) != len(grantable) {
-			return nil, fmt.Errorf("inconsistent ACL of %s", o.Identity)
-		}
-		for i := range grantees {
-			o.ACL = append(o.ACL, ACLItem{Grantee: grantees[i], Privilege: privileges[i], Grantable: grantable[i]})
+		if o.ACL, err = acl.items(); err != nil {
+			return nil, fmt.Errorf("%s: %w", o.Identity, err)
 		}
 		out = append(out, o)
 	}
@@ -412,9 +433,12 @@ func (c *Client) GrantOnSchemaObject(ctx context.Context, kind SchemaObjectKind,
 // exists holds nothing to revoke.
 func (c *Client) RevokeOnSchemaObject(ctx context.Context, kind SchemaObjectKind, schema, identity string, oid int64,
 	grantee string, privileges []string, mode RevokeMode) error {
-	canonical, found, err := c.ResolveSchemaObject(ctx, kind, schema, identity, oid)
+	canonical, resolved, found, err := c.resolveSchemaObject(ctx, kind, schema, identity, oid)
 	if err != nil || !found {
 		return err
+	}
+	if kind == SchemaTable {
+		return c.revokeOnTable(ctx, canonical, resolved, grantee, privileges, mode)
 	}
 	query, err := buildSchemaObjectPrivilegesQuery(false, kind, canonical, grantee, privileges, false, mode)
 	if err != nil {

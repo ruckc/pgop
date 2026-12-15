@@ -24,6 +24,7 @@ directory, and every manifest on this page is validated against the CRDs by
 | Who may connect | Database `spec.grants` (`CONNECT`) and `publicPrivileges.connect: false` | PostgreSQL lets every role connect by default |
 | Access to a schema | `schemas[].grants` (`USAGE`, `CREATE`) | |
 | Access to existing tables, sequences, functions, types | `schemas[].objectGrants` | `"*"` for every object of a kind |
+| Access to some columns of a table | `schemas[].objectGrants` with `columns` | `SELECT`, `INSERT`, `UPDATE`, `REFERENCES`; only adds access |
 | Access to tables created later | `schemas[].defaultPrivileges` | For the role that creates them (the migrator) |
 | Privileges a Role writer must not get alone | Cluster `spec.rolePolicy` | Privileged attributes, `pg_*` roles, outside roles, untrusted extensions, custom settings, adoption |
 
@@ -387,8 +388,8 @@ SELECT has_table_privilege('shop_ro', 'app.orders', 'INSERT');        -- false
 
 The resources report the same in their status: `Role.status.managedMemberships`,
 `managedSettings`, and `Database.status.managedGrants`,
-`managedSchemaGrants`, `managedObjectGrants`, `managedDefaultPrivileges` and
-`objectGrants` (counts of granted and skipped objects).
+`managedSchemaGrants`, `managedObjectGrants`, `managedColumnGrants`,
+`managedDefaultPrivileges` and `objectGrants` (counts of granted and skipped objects).
 
 ## NOLOGIN owner and a migrator that uses SET ROLE
 
@@ -598,7 +599,7 @@ pgop revokes what it granted and nothing else:
 |--------|--------|
 | Remove an entry from `memberships` | `REVOKE <group> FROM <role>` (if pgop granted it) |
 | Remove a role or privilege from `grants`, `schemas[].grants` | The privilege pgop added is revoked; privileges the grantee already held are kept |
-| Remove an `objectGrants` entry, or narrow `objects` | Revoked on the objects no entry selects any more |
+| Remove an `objectGrants` entry, or narrow `objects` or `columns` | Revoked on the objects and columns no entry selects any more |
 | Remove a `defaultPrivileges` entry | `ALTER DEFAULT PRIVILEGES ... REVOKE`; objects created meanwhile keep their grants (revoke them with `objectGrants` or by hand) |
 | Remove a `settings` key | `ALTER ROLE/DATABASE ... RESET` |
 | Narrow the Cluster's `rolePolicy` | Attributes are removed, memberships and grants pgop made that the policy no longer allows are revoked |

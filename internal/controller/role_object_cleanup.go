@@ -35,8 +35,9 @@ import (
 // Cluster pause the object grants and default privileges that name it, which
 // revokes what their ledgers record. The Role controller does not wait for
 // that: right before DROP ROLE it revokes, in each such database, exactly
-// what the Databases' ledgers (status.managedObjectGrants and
-// status.managedDefaultPrivileges) record for the role. Nothing else is
+// what the Databases' ledgers (status.managedObjectGrants,
+// status.managedColumnGrants and status.managedDefaultPrivileges) record for
+// the role. Nothing else is
 // touched (pgop never runs DROP OWNED): privileges granted outside pgop, and
 // objects the role owns, still block the drop, which is reported with
 // reason RoleDropBlocked.
@@ -44,6 +45,7 @@ import (
 // recordedObjectAccess is what one database's ledgers record for a role.
 type recordedObjectAccess struct {
 	objects  []postgresv1alpha1.ManagedObjectGrant
+	columns  []postgresv1alpha1.ManagedColumnGrant
 	defaults []postgresv1alpha1.ManagedDefaultPrivilege
 	// created lists default privileges to the role, recorded in a ledger or
 	// declared in a spec: the privileges they gave the role on the objects
@@ -94,6 +96,11 @@ func recordedObjectAccessFrom(databases []postgresv1alpha1.Database, cluster *po
 				at(name).objects = append(at(name).objects, g)
 			}
 		}
+		for _, g := range db.Status.ManagedColumnGrants {
+			if g.Role == role && validColumnLedgerEntry(g) {
+				at(name).columns = append(at(name).columns, g)
+			}
+		}
 		seen := map[string]bool{}
 		addCreated := func(schema, forRole string, kind defaultKindInfo, privileges []string) {
 			k := schema + "|" + forRole + "|" + string(kind.api)
@@ -132,6 +139,8 @@ func recordedObjectAccessFrom(databases []postgresv1alpha1.Database, cluster *po
 type objectAccessRevoker interface {
 	RevokeOnSchemaObject(ctx context.Context, kind postgres.SchemaObjectKind, schema, identity string, oid int64,
 		grantee string, privileges []string, mode postgres.RevokeMode) error
+	RevokeOnTableColumn(ctx context.Context, table int64, number int32, grantee string, privileges []string,
+		mode postgres.RevokeMode) error
 	RevokeDefaultPrivileges(ctx context.Context, t postgres.DefaultPrivilegesTarget, grantee string, privileges []string,
 		mode postgres.RevokeMode) error
 	RoleOIDs(ctx context.Context, names []string) (map[string]int64, error)
@@ -151,6 +160,11 @@ var _ objectAccessRevoker = (*postgres.Client)(nil)
 // them into the objects' ACLs).
 func revokeRecordedObjectAccess(ctx context.Context, pg objectAccessRevoker, role string, rec *recordedObjectAccess) error {
 	var errs []error
+	for _, g := range rec.columns {
+		errs = append(errs, revokeRecorded(g.Privileges, g.GrantOptions, func(privs []string, mode postgres.RevokeMode) error {
+			return pg.RevokeOnTableColumn(ctx, g.OID, g.ColumnNumber, g.Role, privs, mode)
+		}))
+	}
 	for _, g := range rec.objects {
 		ki, ok := objectKindOf(g.Kind)
 		if !ok {

@@ -599,6 +599,28 @@ spec:
                           ObjectGrantSpec grants privileges on objects of one kind in the schema to
                           a role.
                         properties:
+                          columns:
+                            description: |-
+                              columns limits the grant to these columns of the tables named in
+                              objects (GRANT SELECT (id, login) ON ...), by their name as stored in
+                              PostgreSQL (case-sensitive, without quotes). Only for kind table, with
+                              named objects (not "*") and the privileges SELECT, INSERT, UPDATE and
+                              REFERENCES. Every named table must have every column: a missing one is
+                              reported (reason ObjectNotFound) and retried. Without columns the
+                              grant is on the whole table. A column grant only adds access: it does
+                              not narrow what the role can already read or write through the whole
+                              table, PUBLIC or another role. An empty list is rejected, and a null
+                              (a blank value in a template) is refused by the operator: neither is
+                              read as the whole table.
+                            items:
+                              maxLength: 63
+                              minLength: 1
+                              type: string
+                            maxItems: 64
+                            minItems: 1
+                            nullable: true
+                            type: array
+                            x-kubernetes-list-type: set
                           kind:
                             description: |-
                               kind is the kind of object: table (also views, materialized views and
@@ -704,6 +726,20 @@ spec:
                         - message: type privileges are USAGE or ALL
                           rule: self.kind != 'type' || self.privileges.all(p, p in
                             ['USAGE', 'ALL'])
+                        - message: columns only apply to kind table
+                          rule: '!has(self.columns) || self.kind == ''table'''
+                        - message: column privileges are SELECT, INSERT, UPDATE or
+                            REFERENCES
+                          rule: '!has(self.columns) || self.privileges.all(p, p in
+                            [''SELECT'', ''INSERT'', ''UPDATE'', ''REFERENCES''])'
+                        - message: 'columns need named tables: "*" cannot be used
+                            in objects'
+                          rule: '!has(self.columns) || !self.objects.exists(o, o ==
+                            ''*'')'
+                        - message: 'columns are named one by one: leave columns out
+                            to grant on the whole table'
+                          rule: '!has(self.columns) || !self.columns.exists(c, c ==
+                            ''*'')'
                       maxItems: 32
                       type: array
                     owner:
@@ -951,6 +987,83 @@ spec:
                 items:
                   type: string
                 type: array
+              managedColumnGrants:
+                description: |-
+                  managedColumnGrants lists the privileges pgop has granted on single
+                  columns (spec.schemas[].objectGrants[].columns), per column and grantee.
+                  Only these are revoked once no entry selects the column any more; a
+                  dropped column or table is forgotten. managedObjectGrants and
+                  managedColumnGrants together hold at most 4096 entries.
+                items:
+                  description: |-
+                    ManagedColumnGrant records the privileges pgop granted a role on one
+                    column of a table.
+                  properties:
+                    column:
+                      description: column is the name of the column, as last seen.
+                      maxLength: 63
+                      type: string
+                    columnNumber:
+                      description: |-
+                        columnNumber is the column's number in the table (pg_attribute.attnum),
+                        by which pgop follows it across renames. PostgreSQL never uses the
+                        number of a dropped column again.
+                      format: int32
+                      type: integer
+                    grantOptions:
+                      description: |-
+                        grantOptions are the privileges whose grant option pgop added.
+                        Revoking them cascades to what the grantee passed on.
+                      items:
+                        maxLength: 16
+                        type: string
+                      maxItems: 4
+                      type: array
+                      x-kubernetes-list-type: set
+                    object:
+                      description: |-
+                        object is the table as PostgreSQL renders it (schema-qualified and
+                        quoted), as last seen.
+                      maxLength: 1024
+                      type: string
+                    oid:
+                      description: oid is the table's OID, by which pgop follows it
+                        across renames.
+                      format: int64
+                      type: integer
+                    privileges:
+                      description: |-
+                        privileges are the privileges pgop added. Only these are revoked once
+                        no entry selects the column.
+                      items:
+                        maxLength: 16
+                        type: string
+                      maxItems: 4
+                      type: array
+                      x-kubernetes-list-type: set
+                    role:
+                      description: 'role is the grantee: a PostgreSQL role, or PUBLIC.'
+                      maxLength: 63
+                      type: string
+                    schema:
+                      description: schema is the schema the table is in.
+                      maxLength: 63
+                      type: string
+                  required:
+                  - column
+                  - columnNumber
+                  - object
+                  - oid
+                  - role
+                  - schema
+                  type: object
+                maxItems: 4096
+                type: array
+                x-kubernetes-list-map-keys:
+                - oid
+                - columnNumber
+                - role
+                x-kubernetes-list-type: map
               managedDefaultPrivileges:
                 description: |-
                   managedDefaultPrivileges lists the default privileges pgop has set
