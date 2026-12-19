@@ -317,6 +317,30 @@ const (
 	// unset.
 	defaultStorageSize = "1Gi"
 
+	// ConditionTypeStorageSizeApplied reports whether the data volumes have
+	// the size of spec.storage.size (see reconcileStorage).
+	ConditionTypeStorageSizeApplied = "StorageSizeApplied"
+	// ReasonStorageSizeApplied: every data volume has at least that size.
+	ReasonStorageSizeApplied = "SizeApplied"
+	// ReasonVolumePending: a data volume is not bound yet.
+	ReasonVolumePending = "VolumePending"
+	// ReasonResizing: Kubernetes is expanding a data volume.
+	ReasonResizing = "Resizing"
+	// ReasonFileSystemResizePending: the volume was expanded, its file system
+	// not yet.
+	ReasonFileSystemResizePending = "FileSystemResizePending"
+	// ReasonShrinkNotSupported: spec.storage.size is smaller than a volume.
+	ReasonShrinkNotSupported = "ShrinkNotSupported"
+	// ReasonExpansionNotAllowed: Kubernetes refused the expansion, usually
+	// because the StorageClass does not allow it.
+	ReasonExpansionNotAllowed = "ExpansionNotAllowed"
+	// ReasonQuotaExceeded: a ResourceQuota refused the expansion.
+	ReasonQuotaExceeded = "QuotaExceeded"
+	// ReasonResizeFailed: the storage driver (or the request) failed.
+	ReasonResizeFailed = "ResizeFailed"
+	// ReasonInvalidStorageSize: spec.storage.size is not a quantity.
+	ReasonInvalidStorageSize = "InvalidStorageSize"
+
 	envAWSAccessKeyID     = "AWS_ACCESS_KEY_ID"
 	envAWSSecretAccessKey = "AWS_SECRET_ACCESS_KEY"
 	envPGDatabase         = "PGDATABASE"

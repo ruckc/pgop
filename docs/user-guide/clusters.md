@@ -47,7 +47,7 @@ spec:
 | `image` | string | `postgres:18` | PostgreSQL container image |
 | `replicas` | int | `1` | Number of instances, 1-10: one primary plus asynchronous streaming standbys. See [Replication](replication.md) |
 | `port` | int | `5432` | PostgreSQL listen port |
-| `storage.size` | string | `1Gi` | PVC size (e.g., "10Gi") |
+| `storage.size` | string | `1Gi` | PVC size (e.g., "10Gi"). Can be raised later, never lowered. See [Growing the storage](#growing-the-storage) |
 | `storage.storageClassName` | string | - | Storage class name |
 | `storage.retainPolicy` | string | `Retain` | `Retain` keeps the PVC when the Cluster is deleted; `Delete` removes it. See [Storage retention](#storage-retention) |
 | `resources` | ResourceRequirements | - | CPU/memory requests/limits |
@@ -85,7 +85,7 @@ spec:
 | `tlsSecretHash` | Hash of the certificate the server was last confirmed to present (TLS only) |
 | `parametersHash` | Hash of the generated configuration file the server was last asked to reload (`parameters` only) |
 | `pendingRestart` | Parameters the server reports as needing a restart (`pg_settings.pending_restart`) |
-| `conditions` | Detailed status conditions (`Available`, `ExistingVolume`, `TLSReady`, `ParametersApplied`, `ReplicationHealthy`) |
+| `conditions` | Detailed status conditions (`Available`, `ExistingVolume`, `TLSReady`, `ParametersApplied`, `ReplicationHealthy`, `StorageSizeApplied`) |
 
 ## Parameters
 
@@ -398,6 +398,54 @@ owned by another UID. This includes the root init container, which needs the
 assumed to be owned by 999. To reuse a volume a Cluster with another
 `podSecurity` left behind, create the new Cluster with that `podSecurity`
 first, then change it.
+
+## Growing the storage
+
+Raise `spec.storage.size` to grow the data volumes of an existing Cluster:
+
+```bash
+kubectl patch cluster my-cluster --type merge -p '{"spec":{"storage":{"size":"20Gi"}}}'
+kubectl wait cluster/my-cluster --for=condition=StorageSizeApplied --timeout=10m
+```
+
+If Helm or GitOps manages the Cluster, change the size there.
+
+The operator raises the storage request of the existing PVC of every instance,
+and Kubernetes expands the volumes in place. No PVC or StatefulSet is deleted
+or recreated. This also works while PostgreSQL is down because its disk is
+full. The StorageClass must have `allowVolumeExpansion: true`.
+
+The `StorageSizeApplied` condition reports the result:
+
+| Status | Reason | Meaning |
+|--------|--------|---------|
+| `True` | `SizeApplied` | Every data volume has at least the wanted size |
+| `False` | `VolumePending` | A volume is not bound yet (for example a new standby's) |
+| `False` | `Resizing` | Kubernetes is expanding a volume. If it stays like this, look at the events of the PVC |
+| `False` | `FileSystemResizePending` | The volume is larger, its file system not yet. Some storage drivers finish only when the pod is restarted |
+| `False` | `ShrinkNotSupported` | The size is smaller than what a volume was requested with. The volume is left unchanged |
+| `False` | `ExpansionNotAllowed` | Kubernetes refused the change, usually because the StorageClass does not allow expansion |
+| `False` | `QuotaExceeded` | A ResourceQuota does not leave room for the new size |
+| `False` | `ResizeFailed` | The storage driver could not expand the volume. The message has its error |
+| `False` | `InvalidStorageSize` | `spec.storage.size` is not a valid quantity |
+
+Failures are also recorded as Warning events and retried. They never affect
+`Available`.
+
+Notes:
+
+- The operator does not restart PostgreSQL to grow a volume. However, two
+  defaults are a quarter of the volume size: `max_slot_wal_keep_size` of a
+  [replicated](replication.md) Cluster and `archivePushQueueMax` of a
+  [physical backup](backups.md). Unless you set them yourself, the pods restart
+  once when the primary's volume has reached the new size.
+- The StatefulSet's `volumeClaimTemplates` cannot be changed and keeps the
+  original size. The volume of a standby added later is created at that size and
+  then expanded the same way.
+- If an expansion fails because the size is more than the storage can provide,
+  first lower `spec.storage.size` to a size that fits (larger than the current
+  capacity), then lower the PVC's `spec.resources.requests.storage` to the same
+  value. Kubernetes 1.34+ allows that for an expansion that has not succeeded.
 
 ## Storage Retention
 

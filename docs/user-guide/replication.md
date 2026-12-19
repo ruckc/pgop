@@ -170,7 +170,9 @@ instance.
 
 The default `max_slot_wal_keep_size` is a server option in the pod template:
 changing `storage.size` (without setting `max_slot_wal_keep_size` in
-`spec.parameters`) restarts the pods once.
+`spec.parameters`) restarts the pods once. After
+[growing the storage](clusters.md#growing-the-storage) that happens when the
+primary's volume has reached the new size.
 
 ### Synchronous replication
 

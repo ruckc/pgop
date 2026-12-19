@@ -51,7 +51,10 @@ const (
 
 // StorageSpec defines storage configuration for the cluster
 type StorageSpec struct {
-	// size is the size of the persistent volume claim
+	// size is the size of the persistent volume claim of each instance.
+	// Raising it expands the existing volumes in place, if the StorageClass
+	// allows volume expansion. A volume is never made smaller. The
+	// StorageSizeApplied condition reports the progress.
 	// +kubebuilder:default="1Gi"
 	Size string `json:"size,omitempty"`
 

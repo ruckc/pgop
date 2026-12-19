@@ -156,5 +156,50 @@ spec:
 				g.Expect(out).To(ContainSubstring("1"))
 			}).Should(Succeed())
 		})
+
+		// Kind's provisioner cannot expand volumes: this covers what the API
+		// server decides (StorageClass, permissions), not the expansion itself.
+		It("should raise the request of the existing PVC when storage.size is raised", func() {
+			const name = "retain-keep"
+			waitReady(name)
+			get := func(g Gomega, args ...string) string {
+				out, err := utils.Run(exec.Command("kubectl", append([]string{"get", "-n", namespace}, args...)...))
+				g.Expect(err).NotTo(HaveOccurred())
+				return out
+			}
+			expectReason := func(reason string) {
+				GinkgoHelper()
+				Eventually(func(g Gomega) {
+					g.Expect(get(g, "cluster", name,
+						"-o", `jsonpath={.status.conditions[?(@.type=="StorageSizeApplied")].reason}`)).To(Equal(reason))
+				}).Should(Succeed())
+			}
+			setExpansion := func(allow bool) {
+				GinkgoHelper()
+				_, err := utils.Run(exec.Command("kubectl", "patch", "storageclass", "standard", "--type", "merge",
+					"-p", fmt.Sprintf(`{"allowVolumeExpansion":%t}`, allow)))
+				Expect(err).NotTo(HaveOccurred())
+			}
+			expectReason("SizeApplied")
+			podUID := get(Default, "pod", name+"-0", "-o", "jsonpath={.metadata.uid}")
+			pvcUID := get(Default, "pvc", "data-"+name+"-0", "-o", "jsonpath={.metadata.uid}")
+
+			setExpansion(false)
+			_, err := utils.Run(exec.Command("kubectl", "patch", "cluster", name, "-n", namespace, "--type", "merge",
+				"-p", `{"spec":{"storage":{"size":"2Gi"}}}`))
+			Expect(err).NotTo(HaveOccurred())
+			expectReason("ExpansionNotAllowed")
+
+			By("allowing expansion: the operator retries on its own")
+			setExpansion(true)
+			DeferCleanup(setExpansion, false)
+			expectReason("Resizing")
+			Expect(get(Default, "pvc", "data-"+name+"-0",
+				"-o", "jsonpath={.spec.resources.requests.storage}")).To(Equal("2Gi"))
+
+			Expect(get(Default, "pvc", "data-"+name+"-0", "-o", "jsonpath={.metadata.uid}")).To(Equal(pvcUID))
+			Expect(get(Default, "pod", name+"-0", "-o", "jsonpath={.metadata.uid}")).To(Equal(podUID))
+			waitReady(name)
+		})
 	})
 }

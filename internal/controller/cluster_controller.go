@@ -36,7 +36,6 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -163,6 +162,10 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 	}
+
+	// Grow the data volumes to spec.storage.size. First, so a full disk can be
+	// fixed whatever else is wrong. Never fails the reconcile.
+	storageRecheckAfter := r.reconcileStorage(ctx, cluster)
 
 	// Reconcile Secret
 	secret, err := r.reconcileSecret(ctx, cluster)
@@ -291,7 +294,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if tlsPending {
 		result.RequeueAfter = shorterRequeue(result.RequeueAfter, 10*time.Second)
 	}
-	for _, recheck := range []time.Duration{parametersRecheck, replicationRecheck, archiveRecheck} {
+	for _, recheck := range []time.Duration{parametersRecheck, replicationRecheck, archiveRecheck, storageRecheckAfter} {
 		if recheck > 0 {
 			result.RequeueAfter = shorterRequeue(result.RequeueAfter, recheck)
 		}
@@ -969,7 +972,12 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	volumes = append(volumes, configVolumes...)
 	container.VolumeMounts = append(container.VolumeMounts, tlsMounts...)
 	container.VolumeMounts = append(container.VolumeMounts, configMounts...)
-	container.Args = postgresServerArgs(cluster)
+	// Settings derived from the volume size use the size it has now.
+	sized, err := r.withActualStorageSize(ctx, cluster)
+	if err != nil {
+		return err
+	}
+	container.Args = postgresServerArgs(sized)
 
 	// Physical backups: the Postgres+pgBackRest image, WAL archiving and the
 	// pgbackrest sidecar (applied first, so the replication bootstrap init
@@ -977,7 +985,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	// physical Backup.
 	var sidecars []corev1.Container
 	if backup != nil {
-		sidecar, withBackup, err := applyPgbackrestTemplate(cluster, backup, layout, &container, volumes)
+		sidecar, withBackup, err := applyPgbackrestTemplate(sized, backup, layout, &container, volumes)
 		if err != nil {
 			return err
 		}
@@ -990,7 +998,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	// Clusters that never had more than one instance.
 	var initContainers []corev1.Container
 	if replication {
-		initContainers, volumes = applyReplicationTemplate(cluster, secret.Name, layout, &container, volumes)
+		initContainers, volumes = applyReplicationTemplate(sized, secret.Name, layout, &container, volumes)
 	}
 	owner := postgresOwner(postgresIDs(cluster))
 	withVolumePermissions := func(initContainers []corev1.Container, chownAll bool) []corev1.Container {
@@ -1066,9 +1074,9 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	}
 	containers := append([]corev1.Container{container}, sidecars...)
 
-	storageSize := cluster.Spec.Storage.Size
-	if storageSize == "" {
-		storageSize = defaultStorageSize
+	size, err := storageSize(cluster)
+	if err != nil {
+		return err
 	}
 
 	sts = &appsv1.StatefulSet{
@@ -1110,7 +1118,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 						},
 						Resources: corev1.VolumeResourceRequirements{
 							Requests: corev1.ResourceList{
-								corev1.ResourceStorage: resource.MustParse(storageSize),
+								corev1.ResourceStorage: size,
 							},
 						},
 						StorageClassName: cluster.Spec.Storage.StorageClassName,
@@ -1789,6 +1797,8 @@ func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// so new pods get their role label and readiness changes re-check
 		// replication.
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(clustersForPod)).
+		// Data PVCs belong to the StatefulSet too: follow their expansion.
+		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(clustersForDataPVC)).
 		// A physical Backup changes the pod template of the Cluster it names.
 		Watches(&postgresv1alpha1.Backup{}, handler.EnqueueRequestsFromMapFunc(clustersForBackup))
 	// Watch cert-manager Certificates only when cert-manager is installed: a
