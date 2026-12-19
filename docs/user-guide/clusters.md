@@ -446,8 +446,8 @@ Notes:
   then expanded the same way. Its first copy of the data can run out of space
   until then, and is retried. Storage that cannot expand a volume in use may
   never finish this.
-- A standby's volume is never smaller than the primary's, even if
-  `spec.storage.size` is.
+- A standby's volume is expanded to the size requested for the primary's, even
+  if `spec.storage.size` is smaller.
 - If an expansion fails because the size is more than the storage can provide,
   first lower `spec.storage.size` to a size that fits (larger than the current
   capacity; the condition stays `False`), then lower the PVC's `spec.resources.requests.storage` to the same

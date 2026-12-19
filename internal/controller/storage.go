@@ -68,12 +68,13 @@ type volumeState struct {
 // volumeClaimTemplates are immutable and keep the size the Cluster was created
 // with (the volume of a standby added later is created at that size and then
 // grown here). It does not depend on the Cluster being ready, so a full disk
-// can be fixed. It never fails the reconcile; it returns when to look again.
-func (r *ClusterReconciler) reconcileStorage(ctx context.Context, cluster *postgresv1alpha1.Cluster) time.Duration {
+// can be fixed. It never fails the reconcile; it returns when to look again,
+// and whether Kubernetes refused to expand the primary's volume.
+func (r *ClusterReconciler) reconcileStorage(ctx context.Context, cluster *postgresv1alpha1.Cluster) (recheck time.Duration, primaryRefused bool) {
 	size, err := storageSize(cluster)
 	if err != nil {
 		r.setStorageCondition(cluster, volumeState{reason: ReasonInvalidStorageSize, message: err.Error(), failed: true})
-		return 0
+		return 0, false
 	}
 	var result volumeState
 	var messages []string
@@ -87,7 +88,7 @@ func (r *ClusterReconciler) reconcileStorage(ctx context.Context, cluster *postg
 		err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: cluster.Namespace}, pvc)
 		if err != nil && !apierrors.IsNotFound(err) {
 			logf.FromContext(ctx).Error(err, "Failed to get a data volume", "pvc", name)
-			return storageRecheck
+			return storageRecheck, primaryRefused
 		}
 		if err != nil || pvc.DeletionTimestamp != nil {
 			continue
@@ -95,13 +96,17 @@ func (r *ClusterReconciler) reconcileStorage(ctx context.Context, cluster *postg
 		found = true
 		state := r.reconcileVolumeSize(ctx, cluster, pvc, size)
 		if ordinal == 0 {
+			primaryRefused = state.reason == ReasonExpansionNotAllowed || state.reason == ReasonQuotaExceeded
 			// A standby holds everything the primary does: when the spec is
 			// smaller than the primary's volume, it needs that size too.
 			if primary := provisionedSize(pvc); primary.Cmp(size) > 0 {
 				size = primary
 			}
 		}
-		if state.reason == "" {
+		capacity := pvc.Status.Capacity[corev1.ResourceStorage]
+		if state.reason == "" || (ordinal > 0 && state.reason == ReasonShrinkNotSupported && capacity.Cmp(size) >= 0) {
+			// A standby's volume may be larger than needed: the primary may
+			// have taken back an expansion the standby already got.
 			continue
 		}
 		messages = append(messages, state.message)
@@ -113,15 +118,15 @@ func (r *ClusterReconciler) reconcileStorage(ctx context.Context, cluster *postg
 	if !found {
 		// Not created yet.
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, ConditionTypeStorageSizeApplied)
-		return 0
+		return 0, false
 	}
 	if result.reason == "" {
 		r.setStorageCondition(cluster, volumeState{message: fmt.Sprintf("Every data volume has at least %s", size.String())})
-		return 0
+		return 0, false
 	}
 	result.message = strings.Join(messages, "; ")
 	r.setStorageCondition(cluster, result)
-	return storageRecheck
+	return storageRecheck, primaryRefused
 }
 
 // reconcileVolumeSize raises the storage request of one data PVC to size if it
@@ -168,14 +173,18 @@ func (r *ClusterReconciler) reconcileVolumeSize(ctx context.Context, cluster *po
 // PVC itself, and the API server decides whether it may: the operator never
 // lowers a request.
 func shrinkRefused(pvc *corev1.PersistentVolumeClaim, requested, capacity, size resource.Quantity) volumeState {
-	if capacity.IsZero() || capacity.Cmp(requested) >= 0 || size.Cmp(capacity) <= 0 {
+	if capacity.IsZero() || capacity.Cmp(requested) >= 0 {
 		return volumeState{reason: ReasonShrinkNotSupported, failed: true, message: fmt.Sprintf(
 			"volume %s was requested with %s and cannot be reduced to %s; it is left unchanged. Set spec.storage.size to %s or more",
 			pvc.Name, requested.String(), size.String(), requested.String())}
 	}
+	advice := fmt.Sprintf("To expand it to %s instead, also lower spec.resources.requests.storage of the PVC to %s", size.String(), size.String())
+	if size.Cmp(capacity) <= 0 {
+		advice = fmt.Sprintf("To take the expansion back, set spec.storage.size and then spec.resources.requests.storage of the PVC to a size slightly larger than %s", capacity.String())
+	}
 	state := volumeState{reason: ReasonShrinkNotSupported, failed: true, message: fmt.Sprintf(
-		"volume %s has %s and its expansion to %s has not finished. To expand it to %s instead, also lower spec.resources.requests.storage of the PVC to %s",
-		pvc.Name, capacity.String(), requested.String(), size.String(), size.String())}
+		"volume %s has %s and its expansion to %s has not finished. %s",
+		pvc.Name, capacity.String(), requested.String(), advice)}
 	if msg, ok := resizeError(pvc); ok {
 		state.reason = ReasonResizeFailed
 		state.message += ". The storage driver reported: " + msg
@@ -320,17 +329,16 @@ const (
 // volume grows, so the pods restart once, when it has the new size, and a
 // limit that was already derived from the larger size (raised before the
 // operator could expand volumes) is not cut for the time in between, which
-// could cost a standby its slot or drop WAL. Once the expansion failed, limits
-// too large for the volume are lowered after all.
-func keepWALLimits(cluster *postgresv1alpha1.Cluster, backup *postgresv1alpha1.Backup, existing, desired []corev1.Container) {
-	cond := meta.FindStatusCondition(cluster.Status.Conditions, ConditionTypeStorageSizeApplied)
-	failed := cond != nil && slices.Contains([]string{ReasonExpansionNotAllowed, ReasonQuotaExceeded, ReasonResizeFailed}, cond.Reason)
+// could cost a standby its slot or drop WAL. Only when Kubernetes refused to
+// expand the primary's volume are limits too large for it lowered after all;
+// any other error may be temporary.
+func keepWALLimits(refused bool, backup *postgresv1alpha1.Backup, existing, desired []corev1.Container) {
 	keep := func(current, wanted string) string {
 		c, err := strconv.ParseInt(current, 10, 64)
 		if err != nil {
 			return wanted
 		}
-		if w, err := strconv.ParseInt(wanted, 10, 64); failed && err == nil && w < c {
+		if w, err := strconv.ParseInt(wanted, 10, 64); refused && err == nil && w < c {
 			return wanted
 		}
 		return current

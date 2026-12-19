@@ -25,11 +25,13 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	postgresv1alpha1 "github.com/ruckc/pgop/api/v1alpha1"
@@ -249,6 +251,50 @@ var _ = Describe("Cluster storage expansion", func() {
 		Expect(slotArg()).To(Equal("max_slot_wal_keep_size=1280MB"))
 	})
 
+	It("keeps the WAL limits when only a standby's volume is refused", func() {
+		upgraded(expandable)
+		createPVC("data-db-1", fixed, "5Gi")
+		setCapacity("data-db-1", "5Gi")
+		before := stsGeneration()
+		reconcileOnce()
+		expectCondition(metav1.ConditionFalse, ReasonExpansionNotAllowed, "data-db-1")
+		Expect(requestOf("data-db-0")).To(Equal(grown))
+		setCapacity("data-db-0", grown)
+		reconcileOnce()
+		Expect(stsGeneration()).To(Equal(before))
+	})
+
+	It("keeps the WAL limits after a temporary error", func() {
+		upgraded(expandable)
+		before := stsGeneration()
+		watching, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+		Expect(err).NotTo(HaveOccurred())
+		r.Client = interceptor.NewClient(watching, interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+					return apierrors.NewServiceUnavailable("try again")
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		})
+		reconcileOnce()
+		expectCondition(metav1.ConditionFalse, ReasonResizeFailed, "try again")
+		Expect(stsGeneration()).To(Equal(before))
+		r.Client = k8sClient
+		reconcileOnce()
+		expectCondition(metav1.ConditionFalse, ReasonResizing, "")
+		Expect(stsGeneration()).To(Equal(before))
+	})
+
+	It("accepts a standby larger than the size the primary settled on", func() {
+		cluster.Spec.Replicas = 2
+		start(expandable)
+		createPVC("data-db-1", expandable, grown)
+		setCapacity("data-db-1", grown)
+		reconcileOnce()
+		expectCondition(metav1.ConditionTrue, ReasonStorageSizeApplied, "")
+	})
+
 	It("guides through taking back an expansion that failed", func() {
 		start(expandable)
 		resize(grown)
@@ -260,6 +306,10 @@ var _ = Describe("Cluster storage expansion", func() {
 		expectCondition(metav1.ConditionFalse, ReasonResizeFailed, "of the PVC to 8Gi")
 		Expect(condition().Message).To(ContainSubstring("pool is full"))
 		Expect(requestOf("data-db-0")).To(Equal(grown), "the operator never lowers a request")
+		resize("5Gi")
+		reconcileOnce()
+		expectCondition(metav1.ConditionFalse, ReasonResizeFailed, "slightly larger than 5Gi")
+		Expect(condition().Message).To(ContainSubstring("pool is full"))
 	})
 
 	It("records a new event for another refused size with the same reason", func() {

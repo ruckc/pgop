@@ -165,7 +165,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	// Grow the data volumes to spec.storage.size. First, so a full disk can be
 	// fixed whatever else is wrong. Never fails the reconcile.
-	storageRecheckAfter := r.reconcileStorage(ctx, cluster)
+	storageRecheckAfter, growthRefused := r.reconcileStorage(ctx, cluster)
 
 	// Reconcile Secret
 	secret, err := r.reconcileSecret(ctx, cluster)
@@ -233,7 +233,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	} // else reconcileStatefulSet reports the layout error
 
 	// Reconcile StatefulSet
-	if err := r.reconcileStatefulSet(ctx, cluster, secret, replication, backup, backupState); err != nil {
+	if err := r.reconcileStatefulSet(ctx, cluster, secret, replication, backup, backupState, growthRefused); err != nil {
 		log.Error(err, "Failed to reconcile StatefulSet")
 		return r.updateStatus(ctx, cluster, false, err)
 	}
@@ -929,7 +929,7 @@ func (r *ClusterReconciler) reconcileService(ctx context.Context, cluster *postg
 }
 
 func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *postgresv1alpha1.Cluster, secret *corev1.Secret,
-	replication bool, backup *postgresv1alpha1.Backup, backupState physicalBackupState) error {
+	replication bool, backup *postgresv1alpha1.Backup, backupState physicalBackupState, growthRefused bool) error {
 	stsName := cluster.Name
 
 	// Set defaults
@@ -1029,7 +1029,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		}
 		containers := append([]corev1.Container{container}, sidecars...)
 		if growing {
-			keepWALLimits(cluster, backup, sts.Spec.Template.Spec.Containers, containers)
+			keepWALLimits(growthRefused, backup, sts.Spec.Template.Spec.Containers, containers)
 		}
 		if backup == nil && len(sts.Spec.Template.Spec.Containers) > 0 {
 			r.keepPgopImage(cluster, backupState, sts.Spec.Template.Spec.Containers[0].Image, containers, initContainers)

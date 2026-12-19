@@ -138,10 +138,11 @@ Keep them if you use them, or delete them as well.
   `archivePushQueueMax` (physical backups) are now a quarter of the size the
   volume really has, not of `spec.storage.size`. Only Clusters where the two
   differ are affected, and their pods may restart once. If the spec is larger and the
-  volume **cannot** be expanded, the limits get smaller: a standby that is
+  StorageClass or a quota does not allow the expansion, the limits get smaller: a standby that is
   further behind must then be re-cloned, and WAL still waiting to be archived
   beyond the limit is dropped. Check both before the upgrade, or set the two
-  values yourself.
+  values yourself. If the storage driver fails to expand the volume, the limits
+  stay as they were.
 - A standby's volume is expanded to the size of the primary's if it is smaller.
 
 See [Growing the storage](user-guide/clusters.md#growing-the-storage).
