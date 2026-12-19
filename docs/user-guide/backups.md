@@ -72,7 +72,7 @@ spec:
     fullSchedule: "0 2 * * 0"          # default: Sundays 02:00
     incrementalSchedule: "0 2 * * 1-6" # default: the other days
     # image: ghcr.io/ruckc/pgop-pgbackrest:2.60.1   # default
-    # archivePushQueueMax: 4Gi       # default: a quarter of the Cluster's storage size
+    # archivePushQueueMax: 4Gi       # default: a quarter of the volume size
     # postgresImageIncludesPgbackrest: true   # only for a custom Cluster image, see Images
   retention:
     disabled: false
@@ -114,7 +114,7 @@ spec:
 - **A bound on queued WAL**: while archiving fails (wrong credentials, the
   repository unreachable, the stanza not created yet), WAL waits in `pg_wal`
   up to `physical.archivePushQueueMax` (pgBackRest `archive-push-queue-max`;
-  default a quarter of `storage.size`, at least 64Mi). Beyond it pgBackRest
+  default a quarter of the volume size, at least 64Mi). Beyond it pgBackRest
   **drops** WAL instead of filling the volume and stopping PostgreSQL. See
   [Dropped WAL](#dropped-wal). The Cluster's and the Backup's `WALArchiving`
   condition (checked every minute) turns `False` as soon as archiving fails,

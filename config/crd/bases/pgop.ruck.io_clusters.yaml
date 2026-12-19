@@ -525,7 +525,11 @@ spec:
                     type: string
                   size:
                     default: 1Gi
-                    description: size is the size of the persistent volume claim
+                    description: |-
+                      size is the size of the persistent volume claim of each instance.
+                      Raising it expands the existing volumes in place, if the StorageClass
+                      allows volume expansion. A volume is never made smaller. The
+                      StorageSizeApplied condition reports the progress.
                     type: string
                   storageClassName:
                     description: storageClassName is the name of the StorageClass

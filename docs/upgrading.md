@@ -125,7 +125,29 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
-## Unreleased: column grants
+## Unreleased: growing the storage
+
+- `spec.storage.size` now applies to existing Clusters. **If you raised it
+  earlier, when that had no effect, the volumes are expanded after the
+  upgrade.** Compare it with the PVCs first if you don't want that. The PVCs of
+  a StorageClass that does not allow expansion stay as they are.
+- Every Cluster gets a `StorageSizeApplied` condition. It is `False` (with a
+  Warning event) when the volumes cannot have the size of the spec, also when
+  the spec is smaller than the volume.
+- The defaults of `max_slot_wal_keep_size` (replicated Clusters) and
+  `archivePushQueueMax` (physical backups) are now a quarter of the size the
+  volume really has, not of `spec.storage.size`. Only Clusters where the two
+  differ are affected, and their pods may restart once. If the spec is larger and the
+  StorageClass or a quota does not allow the expansion, the limits get smaller: a standby that is
+  further behind must then be re-cloned, and WAL still waiting to be archived
+  beyond the limit is dropped. Check both before the upgrade, or set the two
+  values yourself. If the storage driver fails to expand the volume, the limits
+  stay as they were.
+- A standby's volume is expanded to the size of the primary's if it is smaller.
+
+See [Growing the storage](user-guide/clusters.md#growing-the-storage).
+
+## v1.4.0: column grants
 
 - New, opt-in: `objectGrants` entries of kind `column` grant on some columns of
   a table instead of the whole table. See

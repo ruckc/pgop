@@ -167,6 +167,7 @@ Condition types:
 | `PhysicalBackup` | Only present once a physical `Backup` named the Cluster. `True` (`Enabled`) while WAL is archived for it; `False` with `Invalid` (a physical Backup names the Cluster but cannot be used; nothing is archived) or `Disabled` (no physical Backup any more; pgop's Postgres+pgBackRest image is kept). See [Backups](../user-guide/backups.md#what-the-operator-sets-up). |
 | `WALArchiving` | Only with a physical Backup. `True` (`Archiving`), `False` with `ArchiveFailing` or `WALDropped` (latched until a backup that started more than ~2 minutes after the drop succeeds; a restored or cloned data directory does not carry the marker), `Unknown` (`NoWALArchivedYet`, `Unknown`). Mirrored on the Backup. See [Backups: Dropped WAL](../user-guide/backups.md#dropped-wal). |
 | `RestoreInterrupted` | `True` while a physical restore failed or was interrupted after its Job started: the Cluster stays stopped (annotation `pgop.ruck.io/restore-interrupted`) until a new Restore succeeds. See [Restores](../user-guide/restores.md#failed-or-interrupted-restores). |
+| `StorageSizeApplied` | `True` (reason `SizeApplied`) when every data volume has at least `spec.storage.size`. `False` with reason `VolumePending`, `VolumeLost`, `Resizing`, `FileSystemResizePending`, `ShrinkNotSupported` (a smaller size is refused), `ExpansionNotAllowed` (usually the StorageClass), `QuotaExceeded`, `ResizeFailed` or `InvalidStorageSize`. See [Growing the storage](../user-guide/clusters.md#growing-the-storage). Never affects `Available`. |
 | `ParametersApplied` | Only present while `spec.parameters` is set. `True` (reason `Applied`) once every parameter is in effect. `False` with reason `WaitingForServer` (pod not ready, rollout in progress, or no connection), `WaitingForSync` (the server does not see the current configuration file yet), `Reloading` (`pg_reload_conf()` ran; checking the result), `PendingRestart` (a parameter needs a restart; the operator restarts the pod once), `InvalidParameter` (the server rejects a name or value; nothing is reloaded or restarted) or `OverriddenByAlterSystem` (`ALTER SYSTEM` overrides a parameter). Never affects `Available`. |
 
 ---
@@ -902,10 +903,15 @@ Storage configuration for Clusters:
 <!-- pgop-validate: skip (schema notation, not a manifest) -->
 ```yaml
 storage:
-  size: string             # Optional: PVC size (e.g., "10Gi"), default "1Gi"
+  size: string             # Optional: PVC size (e.g., "10Gi"), default "1Gi"; can be raised, never lowered
   storageClassName: string # Optional: StorageClass name
   retainPolicy: string     # Optional: Retain (default) | Delete
 ```
+
+Raising `size` expands the existing data PVCs in place, if the StorageClass
+allows volume expansion. A smaller size is refused and the volumes stay as they
+are. The `StorageSizeApplied` condition reports both. See
+[Growing the storage](../user-guide/clusters.md#growing-the-storage).
 
 `retainPolicy` controls what happens to the data PVCs (`data-<cluster>-<n>`)
 when the Cluster is deleted. `Retain` keeps them; `Delete` removes them with

@@ -36,7 +36,6 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -164,6 +163,10 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 	}
 
+	// Grow the data volumes to spec.storage.size. First, so a full disk can be
+	// fixed whatever else is wrong. Never fails the reconcile.
+	storageRecheckAfter, growthRefused := r.reconcileStorage(ctx, cluster)
+
 	// Reconcile Secret
 	secret, err := r.reconcileSecret(ctx, cluster)
 	if err != nil {
@@ -209,7 +212,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	// TLSReady=False explains why.
 	material, tlsRecheckAt, err := r.prepareTLS(ctx, cluster)
 	if notReady, ok := errors.AsType[*tlsNotReadyError](err); ok {
-		return r.reportTLSNotReady(ctx, cluster, secret, notReady)
+		return r.reportTLSNotReady(ctx, cluster, secret, notReady, storageRecheckAfter)
 	}
 	if err != nil {
 		log.Error(err, "Failed to provision the TLS Secret")
@@ -230,7 +233,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	} // else reconcileStatefulSet reports the layout error
 
 	// Reconcile StatefulSet
-	if err := r.reconcileStatefulSet(ctx, cluster, secret, replication, backup, backupState); err != nil {
+	if err := r.reconcileStatefulSet(ctx, cluster, secret, replication, backup, backupState, growthRefused); err != nil {
 		log.Error(err, "Failed to reconcile StatefulSet")
 		return r.updateStatus(ctx, cluster, false, err)
 	}
@@ -291,7 +294,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if tlsPending {
 		result.RequeueAfter = shorterRequeue(result.RequeueAfter, 10*time.Second)
 	}
-	for _, recheck := range []time.Duration{parametersRecheck, replicationRecheck, archiveRecheck} {
+	for _, recheck := range []time.Duration{parametersRecheck, replicationRecheck, archiveRecheck, storageRecheckAfter} {
 		if recheck > 0 {
 			result.RequeueAfter = shorterRequeue(result.RequeueAfter, recheck)
 		}
@@ -510,7 +513,7 @@ func (r *ClusterReconciler) provisionTLSSecret(ctx context.Context, cluster *pos
 
 // reportTLSNotReady records that the TLS Secret cannot be used, leaving the
 // StatefulSet untouched, and still converges the credentials Secret.
-func (r *ClusterReconciler) reportTLSNotReady(ctx context.Context, cluster *postgresv1alpha1.Cluster, secret *corev1.Secret, notReady *tlsNotReadyError) (ctrl.Result, error) {
+func (r *ClusterReconciler) reportTLSNotReady(ctx context.Context, cluster *postgresv1alpha1.Cluster, secret *corev1.Secret, notReady *tlsNotReadyError, recheck time.Duration) (ctrl.Result, error) {
 	logf.FromContext(ctx).Info("TLS Secret is not usable; leaving the StatefulSet unchanged",
 		"reason", notReady.Reason, "message", notReady.Message)
 	prev := meta.FindStatusCondition(cluster.Status.Conditions, ConditionTypeTLSReady)
@@ -534,8 +537,10 @@ func (r *ClusterReconciler) reportTLSNotReady(ctx context.Context, cluster *post
 	// The TLS Secret is watched; RequeueAfter covers what is not (cert-manager
 	// being installed).
 	result, err := r.updateStatus(ctx, cluster, ready, nil)
-	if err == nil && notReady.RequeueAfter > 0 {
-		result.RequeueAfter = shorterRequeue(result.RequeueAfter, notReady.RequeueAfter)
+	for _, after := range []time.Duration{notReady.RequeueAfter, recheck} {
+		if err == nil && after > 0 {
+			result.RequeueAfter = shorterRequeue(result.RequeueAfter, after)
+		}
 	}
 	return result, err
 }
@@ -924,7 +929,7 @@ func (r *ClusterReconciler) reconcileService(ctx context.Context, cluster *postg
 }
 
 func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *postgresv1alpha1.Cluster, secret *corev1.Secret,
-	replication bool, backup *postgresv1alpha1.Backup, backupState physicalBackupState) error {
+	replication bool, backup *postgresv1alpha1.Backup, backupState physicalBackupState, growthRefused bool) error {
 	stsName := cluster.Name
 
 	// Set defaults
@@ -969,7 +974,12 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	volumes = append(volumes, configVolumes...)
 	container.VolumeMounts = append(container.VolumeMounts, tlsMounts...)
 	container.VolumeMounts = append(container.VolumeMounts, configMounts...)
-	container.Args = postgresServerArgs(cluster)
+	// Settings derived from the volume size use the size it has now.
+	sized, growing, err := r.withActualStorageSize(ctx, cluster)
+	if err != nil {
+		return err
+	}
+	container.Args = postgresServerArgs(sized)
 
 	// Physical backups: the Postgres+pgBackRest image, WAL archiving and the
 	// pgbackrest sidecar (applied first, so the replication bootstrap init
@@ -977,7 +987,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	// physical Backup.
 	var sidecars []corev1.Container
 	if backup != nil {
-		sidecar, withBackup, err := applyPgbackrestTemplate(cluster, backup, layout, &container, volumes)
+		sidecar, withBackup, err := applyPgbackrestTemplate(sized, backup, layout, &container, volumes)
 		if err != nil {
 			return err
 		}
@@ -990,7 +1000,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	// Clusters that never had more than one instance.
 	var initContainers []corev1.Container
 	if replication {
-		initContainers, volumes = applyReplicationTemplate(cluster, secret.Name, layout, &container, volumes)
+		initContainers, volumes = applyReplicationTemplate(sized, secret.Name, layout, &container, volumes)
 	}
 	owner := postgresOwner(postgresIDs(cluster))
 	withVolumePermissions := func(initContainers []corev1.Container, chownAll bool) []corev1.Container {
@@ -1018,6 +1028,9 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 			initContainers = withVolumePermissions(initContainers, migrating)
 		}
 		containers := append([]corev1.Container{container}, sidecars...)
+		if growing {
+			keepWALLimits(growthRefused, backup, sts.Spec.Template.Spec.Containers, containers)
+		}
 		if backup == nil && len(sts.Spec.Template.Spec.Containers) > 0 {
 			r.keepPgopImage(cluster, backupState, sts.Spec.Template.Spec.Containers[0].Image, containers, initContainers)
 		}
@@ -1066,9 +1079,9 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	}
 	containers := append([]corev1.Container{container}, sidecars...)
 
-	storageSize := cluster.Spec.Storage.Size
-	if storageSize == "" {
-		storageSize = defaultStorageSize
+	size, err := storageSize(cluster)
+	if err != nil {
+		return err
 	}
 
 	sts = &appsv1.StatefulSet{
@@ -1110,7 +1123,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 						},
 						Resources: corev1.VolumeResourceRequirements{
 							Requests: corev1.ResourceList{
-								corev1.ResourceStorage: resource.MustParse(storageSize),
+								corev1.ResourceStorage: size,
 							},
 						},
 						StorageClassName: cluster.Spec.Storage.StorageClassName,
@@ -1789,6 +1802,8 @@ func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// so new pods get their role label and readiness changes re-check
 		// replication.
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(clustersForPod)).
+		// Data PVCs belong to the StatefulSet too: follow their expansion.
+		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(clustersForDataPVC)).
 		// A physical Backup changes the pod template of the Cluster it names.
 		Watches(&postgresv1alpha1.Backup{}, handler.EnqueueRequestsFromMapFunc(clustersForBackup))
 	// Watch cert-manager Certificates only when cert-manager is installed: a
