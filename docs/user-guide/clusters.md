@@ -421,12 +421,13 @@ The `StorageSizeApplied` condition reports the result:
 |--------|--------|---------|
 | `True` | `SizeApplied` | Every data volume has at least the wanted size |
 | `False` | `VolumePending` | A volume is not bound yet (for example a new standby's) |
+| `False` | `VolumeLost` | The PersistentVolume behind a PVC is gone |
 | `False` | `Resizing` | Kubernetes is expanding a volume. If it stays like this, look at the events of the PVC |
 | `False` | `FileSystemResizePending` | The volume is larger, its file system not yet. Some storage drivers finish only when the pod is restarted |
 | `False` | `ShrinkNotSupported` | The size is smaller than what a volume was requested with. The volume is left unchanged |
 | `False` | `ExpansionNotAllowed` | Kubernetes refused the change, usually because the StorageClass does not allow expansion |
 | `False` | `QuotaExceeded` | A ResourceQuota does not leave room for the new size |
-| `False` | `ResizeFailed` | The storage driver could not expand the volume. The message has its error |
+| `False` | `ResizeFailed` | The storage driver could not expand the volume. The message has its error. Older CSI resizers only report errors as events of the PVC; the reason then stays `Resizing` |
 | `False` | `InvalidStorageSize` | `spec.storage.size` is not a valid quantity |
 
 Failures are also recorded as Warning events and retried. They never affect
@@ -438,13 +439,18 @@ Notes:
   defaults are a quarter of the volume size: `max_slot_wal_keep_size` of a
   [replicated](replication.md) Cluster and `archivePushQueueMax` of a
   [physical backup](backups.md). Unless you set them yourself, the pods restart
-  once when the primary's volume has reached the new size.
+  once when the primary's volume has reached the new size. A size that is
+  refused or invalid does not change them.
 - The StatefulSet's `volumeClaimTemplates` cannot be changed and keeps the
   original size. The volume of a standby added later is created at that size and
-  then expanded the same way.
+  then expanded the same way. Its first copy of the data can run out of space
+  until then, and is retried. Storage that cannot expand a volume in use may
+  never finish this.
+- A standby's volume is never smaller than the primary's, even if
+  `spec.storage.size` is.
 - If an expansion fails because the size is more than the storage can provide,
   first lower `spec.storage.size` to a size that fits (larger than the current
-  capacity), then lower the PVC's `spec.resources.requests.storage` to the same
+  capacity; the condition stays `False`), then lower the PVC's `spec.resources.requests.storage` to the same
   value. Kubernetes 1.34+ allows that for an expansion that has not succeeded.
 
 ## Storage Retention

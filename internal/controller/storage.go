@@ -20,6 +20,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -73,27 +75,32 @@ func (r *ClusterReconciler) reconcileStorage(ctx context.Context, cluster *postg
 		r.setStorageCondition(cluster, volumeState{reason: ReasonInvalidStorageSize, message: err.Error(), failed: true})
 		return 0
 	}
-	pvcs := &corev1.PersistentVolumeClaimList{}
-	if err := r.List(ctx, pvcs, client.InNamespace(cluster.Namespace), client.MatchingLabels{
-		LabelAppName:     AppNamePostgresql,
-		LabelAppInstance: cluster.Name,
-	}); err != nil {
-		logf.FromContext(ctx).Error(err, "Failed to list the data volumes")
-		return storageRecheck
-	}
-
 	var result volumeState
 	var messages []string
 	found := false
-	for i := range pvcs.Items {
-		pvc := &pvcs.Items[i]
-		ordinal, ok := pvcOrdinal(cluster, pvc.Name)
-		// Volumes of removed standbys are about to be deleted.
-		if !ok || pvc.DeletionTimestamp != nil || (ordinal > 0 && ordinal >= int(desiredReplicas(cluster))) {
+	// By name, like the StatefulSet controller: a PVC created by hand or
+	// restored from a snapshot may lack pgop's labels. Volumes of removed
+	// standbys are not looked at: they are about to be deleted.
+	for ordinal := range max(1, int(desiredReplicas(cluster))) {
+		pvc := &corev1.PersistentVolumeClaim{}
+		name := fmt.Sprintf("%s-%s-%d", dataVolumeName, cluster.Name, ordinal)
+		err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: cluster.Namespace}, pvc)
+		if err != nil && !apierrors.IsNotFound(err) {
+			logf.FromContext(ctx).Error(err, "Failed to get a data volume", "pvc", name)
+			return storageRecheck
+		}
+		if err != nil || pvc.DeletionTimestamp != nil {
 			continue
 		}
 		found = true
 		state := r.reconcileVolumeSize(ctx, cluster, pvc, size)
+		if ordinal == 0 {
+			// A standby holds everything the primary does: when the spec is
+			// smaller than the primary's volume, it needs that size too.
+			if primary := provisionedSize(pvc); primary.Cmp(size) > 0 {
+				size = primary
+			}
+		}
 		if state.reason == "" {
 			continue
 		}
@@ -124,10 +131,12 @@ func (r *ClusterReconciler) reconcileVolumeSize(ctx context.Context, cluster *po
 	requested := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
 	capacity := pvc.Status.Capacity[corev1.ResourceStorage]
 
+	if pvc.Status.Phase == corev1.ClaimLost {
+		return volumeState{reason: ReasonVolumeLost, failed: true, message: fmt.Sprintf(
+			"volume %s lost its PersistentVolume %s", pvc.Name, pvc.Spec.VolumeName)}
+	}
 	if size.Cmp(requested) < 0 {
-		return volumeState{reason: ReasonShrinkNotSupported, failed: true, message: fmt.Sprintf(
-			"volume %s was requested with %s and cannot be reduced to %s; it is left unchanged. Set spec.storage.size to %s or more",
-			pvc.Name, requested.String(), size.String(), requested.String())}
+		return shrinkRefused(pvc, requested, capacity, size)
 	}
 	if pvc.Status.Phase != corev1.ClaimBound {
 		// Kubernetes only expands bound volumes.
@@ -140,23 +149,71 @@ func (r *ClusterReconciler) reconcileVolumeSize(ctx context.Context, cluster *po
 		return r.expandVolume(ctx, cluster, pvc, requested, size)
 	}
 
-	for _, cond := range pvc.Status.Conditions {
-		if cond.Status != corev1.ConditionTrue {
-			continue
-		}
-		switch cond.Type {
-		case corev1.PersistentVolumeClaimControllerResizeError, corev1.PersistentVolumeClaimNodeResizeError:
-			return volumeState{reason: ReasonResizeFailed, failed: true, message: fmt.Sprintf(
-				"the storage driver failed to expand volume %s from %s to %s: %s",
-				pvc.Name, capacity.String(), size.String(), cond.Message)}
-		case corev1.PersistentVolumeClaimFileSystemResizePending:
-			return volumeState{reason: ReasonFileSystemResizePending, message: fmt.Sprintf(
-				"volume %s was expanded to %s; waiting for the node to grow its file system. If this does not finish, the storage driver may need the pod to be restarted",
-				pvc.Name, size.String())}
-		}
+	if msg, ok := resizeError(pvc); ok {
+		return volumeState{reason: ReasonResizeFailed, failed: true, message: fmt.Sprintf(
+			"the storage driver failed to expand volume %s from %s to %s: %s",
+			pvc.Name, capacity.String(), size.String(), msg)}
+	}
+	if pvcCondition(pvc, corev1.PersistentVolumeClaimFileSystemResizePending) != nil {
+		return volumeState{reason: ReasonFileSystemResizePending, message: fmt.Sprintf(
+			"volume %s was expanded to %s; waiting for the node to grow its file system. If this does not finish, the storage driver may need the pod to be restarted",
+			pvc.Name, size.String())}
 	}
 	return volumeState{reason: ReasonResizing, message: fmt.Sprintf(
 		"expanding volume %s from %s to %s", pvc.Name, capacity.String(), size.String())}
+}
+
+// shrinkRefused reports a spec.storage.size below what a volume was requested
+// with. An expansion that has not happened can be taken back, but only on the
+// PVC itself, and the API server decides whether it may: the operator never
+// lowers a request.
+func shrinkRefused(pvc *corev1.PersistentVolumeClaim, requested, capacity, size resource.Quantity) volumeState {
+	if capacity.IsZero() || capacity.Cmp(requested) >= 0 || size.Cmp(capacity) <= 0 {
+		return volumeState{reason: ReasonShrinkNotSupported, failed: true, message: fmt.Sprintf(
+			"volume %s was requested with %s and cannot be reduced to %s; it is left unchanged. Set spec.storage.size to %s or more",
+			pvc.Name, requested.String(), size.String(), requested.String())}
+	}
+	state := volumeState{reason: ReasonShrinkNotSupported, failed: true, message: fmt.Sprintf(
+		"volume %s has %s and its expansion to %s has not finished. To expand it to %s instead, also lower spec.resources.requests.storage of the PVC to %s",
+		pvc.Name, capacity.String(), requested.String(), size.String(), size.String())}
+	if msg, ok := resizeError(pvc); ok {
+		state.reason = ReasonResizeFailed
+		state.message += ". The storage driver reported: " + msg
+	}
+	return state
+}
+
+// pvcCondition returns the condition of that type if it is True.
+func pvcCondition(pvc *corev1.PersistentVolumeClaim, t corev1.PersistentVolumeClaimConditionType) *corev1.PersistentVolumeClaimCondition {
+	for i, cond := range pvc.Status.Conditions {
+		if cond.Type == t && cond.Status == corev1.ConditionTrue {
+			return &pvc.Status.Conditions[i]
+		}
+	}
+	return nil
+}
+
+// resizeError returns the error the storage driver reported for an expansion.
+// Older CSI resizers only record events, which are not looked at.
+func resizeError(pvc *corev1.PersistentVolumeClaim) (string, bool) {
+	for _, t := range []corev1.PersistentVolumeClaimConditionType{
+		corev1.PersistentVolumeClaimControllerResizeError, corev1.PersistentVolumeClaimNodeResizeError,
+	} {
+		if cond := pvcCondition(pvc, t); cond != nil {
+			return cond.Message, true
+		}
+	}
+	return "", false
+}
+
+// provisionedSize is the size a volume was requested with, or its capacity
+// while an expansion has not finished.
+func provisionedSize(pvc *corev1.PersistentVolumeClaim) resource.Quantity {
+	requested := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
+	if capacity, ok := pvc.Status.Capacity[corev1.ResourceStorage]; ok && capacity.Cmp(requested) < 0 {
+		return capacity
+	}
+	return requested
 }
 
 // expandVolume raises the storage request of a bound PVC. The API server
@@ -210,43 +267,91 @@ func (r *ClusterReconciler) setStorageCondition(cluster *postgresv1alpha1.Cluste
 		cond.Reason = ReasonStorageSizeApplied
 	}
 	prev := meta.FindStatusCondition(cluster.Status.Conditions, ConditionTypeStorageSizeApplied)
-	prevReason := ""
-	if prev != nil {
-		prevReason = prev.Reason
-	}
-	if r.Recorder != nil && prevReason != cond.Reason {
+	if r.Recorder != nil {
 		switch {
-		case state.failed:
+		// Not compared by message: quota and driver messages vary per attempt.
+		case state.failed && (prev == nil || prev.Reason != cond.Reason || prev.ObservedGeneration != cond.ObservedGeneration):
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, cond.Reason, "ExpandVolume", "%s", cond.Message)
-		case state.reason == "" && prev != nil && prevReason != ReasonVolumePending:
+		case state.reason == "" && prev != nil && prev.Status != metav1.ConditionTrue && prev.Reason != ReasonVolumePending:
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, cond.Reason, "ExpandVolume", "%s", cond.Message)
 		}
 	}
 	meta.SetStatusCondition(&cluster.Status.Conditions, cond)
 }
 
-// withActualStorageSize returns the Cluster with spec.storage.size limited to
-// the capacity the primary's volume has now. Server settings derived from the
-// volume size (max_slot_wal_keep_size, the archive queue) bound the WAL that
-// may pile up on that volume, so they follow a larger size only once the
-// volume really has it: a refused expansion must not let WAL fill the disk.
-func (r *ClusterReconciler) withActualStorageSize(ctx context.Context, cluster *postgresv1alpha1.Cluster) (*postgresv1alpha1.Cluster, error) {
+// withActualStorageSize returns the Cluster with spec.storage.size replaced by
+// the size the primary's volume really has when they differ. Server settings
+// derived from it (max_slot_wal_keep_size, the archive queue) bound the WAL
+// that may pile up on that volume: a size that was refused, is invalid or has
+// not been reached must neither raise nor cut them. growing: an expansion has
+// not been reached yet (see keepWALLimits).
+func (r *ClusterReconciler) withActualStorageSize(ctx context.Context, cluster *postgresv1alpha1.Cluster) (sized *postgresv1alpha1.Cluster, growing bool, err error) {
 	pvc := &corev1.PersistentVolumeClaim{}
-	err := r.Get(ctx, types.NamespacedName{Name: dataPVCName(cluster), Namespace: cluster.Namespace}, pvc)
+	err = r.Get(ctx, types.NamespacedName{Name: dataPVCName(cluster), Namespace: cluster.Namespace}, pvc)
 	if apierrors.IsNotFound(err) {
-		return cluster, nil
+		return cluster, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	capacity, ok := pvc.Status.Capacity[corev1.ResourceStorage]
+	requested := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
+	capacity, bound := pvc.Status.Capacity[corev1.ResourceStorage]
 	size, err := storageSize(cluster)
-	if !ok || err != nil || capacity.Cmp(size) >= 0 {
-		return cluster, nil
+	refused := err != nil || size.Cmp(requested) < 0
+	growing = !refused && bound && capacity.Cmp(size) < 0
+	if !refused && !growing {
+		return cluster, false, nil
 	}
-	limited := cluster.DeepCopy()
-	limited.Spec.Storage.Size = capacity.String()
-	return limited, nil
+	actual := provisionedSize(pvc)
+	if growing {
+		actual = capacity
+	}
+	sized = cluster.DeepCopy()
+	sized.Spec.Storage.Size = actual.String()
+	return sized, growing, nil
+}
+
+const (
+	maxSlotWALKeepSizeArg  = "max_slot_wal_keep_size="
+	envArchivePushQueueMax = "PGBACKREST_ARCHIVE_PUSH_QUEUE_MAX"
+)
+
+// keepWALLimits keeps the WAL limits of the running containers while the
+// volume grows, so the pods restart once, when it has the new size, and a
+// limit that was already derived from the larger size (raised before the
+// operator could expand volumes) is not cut for the time in between, which
+// could cost a standby its slot or drop WAL. Once the expansion failed, limits
+// too large for the volume are lowered after all.
+func keepWALLimits(cluster *postgresv1alpha1.Cluster, backup *postgresv1alpha1.Backup, existing, desired []corev1.Container) {
+	cond := meta.FindStatusCondition(cluster.Status.Conditions, ConditionTypeStorageSizeApplied)
+	failed := cond != nil && slices.Contains([]string{ReasonExpansionNotAllowed, ReasonQuotaExceeded, ReasonResizeFailed}, cond.Reason)
+	keep := func(current, wanted string) string {
+		c, err := strconv.ParseInt(current, 10, 64)
+		if err != nil {
+			return wanted
+		}
+		if w, err := strconv.ParseInt(wanted, 10, 64); failed && err == nil && w < c {
+			return wanted
+		}
+		return current
+	}
+	explicitQueue := backup != nil && backup.Spec.Physical != nil && backup.Spec.Physical.ArchivePushQueueMax != nil
+	for i := range desired {
+		d := &desired[i]
+		at := slices.IndexFunc(existing, func(c corev1.Container) bool { return c.Name == d.Name })
+		if at < 0 {
+			continue
+		}
+		slot := func(a string) bool { return strings.HasPrefix(a, maxSlotWALKeepSizeArg) }
+		if w, c := slices.IndexFunc(d.Args, slot), slices.IndexFunc(existing[at].Args, slot); w >= 0 && c >= 0 {
+			value := func(a string) string { return strings.TrimSuffix(strings.TrimPrefix(a, maxSlotWALKeepSizeArg), "MB") }
+			d.Args[w] = maxSlotWALKeepSizeArg + keep(value(existing[at].Args[c]), value(d.Args[w])) + "MB"
+		}
+		queue := func(e corev1.EnvVar) bool { return e.Name == envArchivePushQueueMax }
+		if w, c := slices.IndexFunc(d.Env, queue), slices.IndexFunc(existing[at].Env, queue); w >= 0 && c >= 0 && !explicitQueue {
+			d.Env[w].Value = keep(existing[at].Env[c].Value, d.Env[w].Value)
+		}
+	}
 }
 
 // clustersForDataPVC maps a data PVC to its Cluster, so a resize that

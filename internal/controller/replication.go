@@ -294,7 +294,7 @@ func replicationServerArgs(cluster *postgresv1alpha1.Cluster) []string {
 		"-c", fmt.Sprintf("max_wal_senders=%d", maxWALSenders),
 		"-c", fmt.Sprintf("max_replication_slots=%d", maxReplicationSlots))
 	if !hasParameter(cluster.Spec.Parameters, "max_slot_wal_keep_size") {
-		args = append(args, "-c", "max_slot_wal_keep_size="+defaultMaxSlotWALKeepSize(cluster))
+		args = append(args, "-c", maxSlotWALKeepSizeArg+defaultMaxSlotWALKeepSize(cluster))
 	}
 	return args
 }

@@ -212,7 +212,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	// TLSReady=False explains why.
 	material, tlsRecheckAt, err := r.prepareTLS(ctx, cluster)
 	if notReady, ok := errors.AsType[*tlsNotReadyError](err); ok {
-		return r.reportTLSNotReady(ctx, cluster, secret, notReady)
+		return r.reportTLSNotReady(ctx, cluster, secret, notReady, storageRecheckAfter)
 	}
 	if err != nil {
 		log.Error(err, "Failed to provision the TLS Secret")
@@ -513,7 +513,7 @@ func (r *ClusterReconciler) provisionTLSSecret(ctx context.Context, cluster *pos
 
 // reportTLSNotReady records that the TLS Secret cannot be used, leaving the
 // StatefulSet untouched, and still converges the credentials Secret.
-func (r *ClusterReconciler) reportTLSNotReady(ctx context.Context, cluster *postgresv1alpha1.Cluster, secret *corev1.Secret, notReady *tlsNotReadyError) (ctrl.Result, error) {
+func (r *ClusterReconciler) reportTLSNotReady(ctx context.Context, cluster *postgresv1alpha1.Cluster, secret *corev1.Secret, notReady *tlsNotReadyError, recheck time.Duration) (ctrl.Result, error) {
 	logf.FromContext(ctx).Info("TLS Secret is not usable; leaving the StatefulSet unchanged",
 		"reason", notReady.Reason, "message", notReady.Message)
 	prev := meta.FindStatusCondition(cluster.Status.Conditions, ConditionTypeTLSReady)
@@ -537,8 +537,10 @@ func (r *ClusterReconciler) reportTLSNotReady(ctx context.Context, cluster *post
 	// The TLS Secret is watched; RequeueAfter covers what is not (cert-manager
 	// being installed).
 	result, err := r.updateStatus(ctx, cluster, ready, nil)
-	if err == nil && notReady.RequeueAfter > 0 {
-		result.RequeueAfter = shorterRequeue(result.RequeueAfter, notReady.RequeueAfter)
+	for _, after := range []time.Duration{notReady.RequeueAfter, recheck} {
+		if err == nil && after > 0 {
+			result.RequeueAfter = shorterRequeue(result.RequeueAfter, after)
+		}
 	}
 	return result, err
 }
@@ -973,7 +975,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	container.VolumeMounts = append(container.VolumeMounts, tlsMounts...)
 	container.VolumeMounts = append(container.VolumeMounts, configMounts...)
 	// Settings derived from the volume size use the size it has now.
-	sized, err := r.withActualStorageSize(ctx, cluster)
+	sized, growing, err := r.withActualStorageSize(ctx, cluster)
 	if err != nil {
 		return err
 	}
@@ -1026,6 +1028,9 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 			initContainers = withVolumePermissions(initContainers, migrating)
 		}
 		containers := append([]corev1.Container{container}, sidecars...)
+		if growing {
+			keepWALLimits(cluster, backup, sts.Spec.Template.Spec.Containers, containers)
+		}
 		if backup == nil && len(sts.Spec.Template.Spec.Containers) > 0 {
 			r.keepPgopImage(cluster, backupState, sts.Spec.Template.Spec.Containers[0].Image, containers, initContainers)
 		}

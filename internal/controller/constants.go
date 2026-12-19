@@ -324,6 +324,8 @@ const (
 	ReasonStorageSizeApplied = "SizeApplied"
 	// ReasonVolumePending: a data volume is not bound yet.
 	ReasonVolumePending = "VolumePending"
+	// ReasonVolumeLost: the PersistentVolume behind a data PVC is gone.
+	ReasonVolumeLost = "VolumeLost"
 	// ReasonResizing: Kubernetes is expanding a data volume.
 	ReasonResizing = "Resizing"
 	// ReasonFileSystemResizePending: the volume was expanded, its file system

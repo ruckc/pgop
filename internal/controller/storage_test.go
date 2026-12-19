@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -38,7 +39,7 @@ import (
 // may be expanded (StorageClass, quota, bound). Nothing really expands
 // volumes: the tests play that part by writing the PVC status.
 var _ = Describe("Cluster storage expansion", func() {
-	const expandable, fixed = "pgop-expandable", "pgop-fixed"
+	const expandable, fixed, grown = "pgop-expandable", "pgop-fixed", "20Gi"
 	var (
 		ctx      context.Context
 		ns       string
@@ -146,6 +147,161 @@ var _ = Describe("Cluster storage expansion", func() {
 		}
 	}
 
+	slotArg := func() string {
+		GinkgoHelper()
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), sts)).To(Succeed())
+		for _, a := range sts.Spec.Template.Spec.Containers[0].Args {
+			if strings.HasPrefix(a, maxSlotWALKeepSizeArg) {
+				return a
+			}
+		}
+		return ""
+	}
+	queueEnv := func() []string {
+		GinkgoHelper()
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), sts)).To(Succeed())
+		var out []string
+		for _, c := range sts.Spec.Template.Spec.Containers {
+			for _, e := range c.Env {
+				if e.Name == envArchivePushQueueMax {
+					out = append(out, e.Value)
+				}
+			}
+		}
+		return out
+	}
+	stsGeneration := func() int64 {
+		GinkgoHelper()
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), sts)).To(Succeed())
+		return sts.Generation
+	}
+	startReplicatedWithBackup := func(class string) {
+		GinkgoHelper()
+		cluster.Spec.Replicas = 2
+		Expect(k8sClient.Create(ctx, &postgresv1alpha1.Backup{
+			ObjectMeta: metav1.ObjectMeta{Name: "wal", Namespace: ns}, Spec: physicalBackupSpec(cluster.Name),
+		})).To(Succeed())
+		start(class)
+		Expect(slotArg()).To(Equal("max_slot_wal_keep_size=1280MB"))
+		Expect(queueEnv()).To(Equal([]string{"1342177280", "1342177280"}))
+	}
+
+	It("does not touch the pods for a refused or invalid size", func() {
+		startReplicatedWithBackup(fixed)
+		before := stsGeneration()
+		for size, reason := range map[string]string{
+			"2Gi": ReasonShrinkNotSupported, "200GB": ReasonInvalidStorageSize, grown: ReasonExpansionNotAllowed,
+		} {
+			resize(size)
+			reconcileOnce()
+			Expect(condition().Reason).To(Equal(reason))
+			Expect(stsGeneration()).To(Equal(before), size)
+		}
+	})
+
+	It("restarts the pods once, when the volume has grown", func() {
+		startReplicatedWithBackup(expandable)
+		before := stsGeneration()
+		resize(grown)
+		reconcileOnce()
+		reconcileOnce()
+		Expect(stsGeneration()).To(Equal(before))
+		setCapacity("data-db-0", grown)
+		reconcileOnce()
+		reconcileOnce()
+		Expect(stsGeneration()).To(Equal(before + 1))
+		Expect(slotArg()).To(Equal("max_slot_wal_keep_size=5120MB"))
+		Expect(queueEnv()).To(Equal([]string{"5368709120", "5368709120"}))
+	})
+
+	// The state left by an older operator: the limits follow the raised spec,
+	// the volume does not.
+	upgraded := func(class string) {
+		GinkgoHelper()
+		cluster.Spec.Storage.Size = grown
+		cluster.Spec.Replicas = 2
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		reconcileOnce()
+		Expect(slotArg()).To(Equal("max_slot_wal_keep_size=5120MB"))
+		createPVC("data-db-0", class, "5Gi")
+		setCapacity("data-db-0", "5Gi")
+	}
+
+	It("keeps the WAL limits of an earlier raised size while the volume grows", func() {
+		upgraded(expandable)
+		before := stsGeneration()
+		reconcileOnce()
+		expectCondition(metav1.ConditionFalse, ReasonResizing, "")
+		reconcileOnce()
+		setCapacity("data-db-0", grown)
+		reconcileOnce()
+		expectCondition(metav1.ConditionTrue, ReasonStorageSizeApplied, "")
+		Expect(stsGeneration()).To(Equal(before), "no restart at all")
+	})
+
+	It("lowers the WAL limits of an earlier raised size the volume cannot get", func() {
+		upgraded(fixed)
+		reconcileOnce()
+		expectCondition(metav1.ConditionFalse, ReasonExpansionNotAllowed, "")
+		Expect(slotArg()).To(Equal("max_slot_wal_keep_size=1280MB"))
+	})
+
+	It("guides through taking back an expansion that failed", func() {
+		start(expandable)
+		resize(grown)
+		reconcileOnce()
+		setCapacity("data-db-0", "5Gi", corev1.PersistentVolumeClaimCondition{
+			Type: corev1.PersistentVolumeClaimNodeResizeError, Status: corev1.ConditionTrue, Message: "pool is full"})
+		resize("8Gi")
+		reconcileOnce()
+		expectCondition(metav1.ConditionFalse, ReasonResizeFailed, "of the PVC to 8Gi")
+		Expect(condition().Message).To(ContainSubstring("pool is full"))
+		Expect(requestOf("data-db-0")).To(Equal(grown), "the operator never lowers a request")
+	})
+
+	It("records a new event for another refused size with the same reason", func() {
+		start(expandable)
+		drainEvents()
+		resize("2Gi")
+		reconcileOnce()
+		resize("3Gi")
+		reconcileOnce()
+		Expect(drainEvents()).To(ConsistOf(ContainSubstring("to 2Gi"), ContainSubstring("to 3Gi")))
+	})
+
+	It("expands a volume without pgop's labels", func() {
+		start(expandable)
+		pvc := getPVC("data-db-0")
+		pvc.Labels = nil
+		Expect(k8sClient.Update(ctx, pvc)).To(Succeed())
+		resize(grown)
+		reconcileOnce()
+		Expect(requestOf("data-db-0")).To(Equal(grown))
+	})
+
+	It("gives a standby the size of a primary larger than the spec", func() {
+		cluster.Spec.Replicas = 2
+		start(expandable)
+		resize("2Gi")
+		createPVC("data-db-1", expandable, "1Gi")
+		setCapacity("data-db-1", "1Gi")
+		reconcileOnce()
+		Expect(requestOf("data-db-1")).To(Equal("5Gi"))
+		expectCondition(metav1.ConditionFalse, ReasonShrinkNotSupported, "data-db-0")
+	})
+
+	It("reports a lost volume", func() {
+		start(expandable)
+		pvc := getPVC("data-db-0")
+		pvc.Status.Phase = corev1.ClaimLost
+		Expect(k8sClient.Status().Update(ctx, pvc)).To(Succeed())
+		reconcileOnce()
+		expectCondition(metav1.ConditionFalse, ReasonVolumeLost, "pv-")
+	})
+
 	It("expands the existing volume in place and reports the progress", func() {
 		start(expandable)
 		uid := getPVC("data-db-0").UID
@@ -153,9 +309,9 @@ var _ = Describe("Cluster storage expansion", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), sts)).To(Succeed())
 		drainEvents()
 
-		resize("20Gi")
+		resize(grown)
 		reconcileOnce()
-		Expect(requestOf("data-db-0")).To(Equal("20Gi"))
+		Expect(requestOf("data-db-0")).To(Equal(grown))
 		expectCondition(metav1.ConditionFalse, ReasonResizing, "from 5Gi to 20Gi")
 		Expect(drainEvents()).To(ConsistOf(HavePrefix("Normal " + ReasonResizing)))
 
@@ -164,9 +320,9 @@ var _ = Describe("Cluster storage expansion", func() {
 		reconcileOnce()
 		expectCondition(metav1.ConditionFalse, ReasonFileSystemResizePending, "data-db-0")
 
-		setCapacity("data-db-0", "20Gi")
+		setCapacity("data-db-0", grown)
 		reconcileOnce()
-		expectCondition(metav1.ConditionTrue, ReasonStorageSizeApplied, "20Gi")
+		expectCondition(metav1.ConditionTrue, ReasonStorageSizeApplied, grown)
 		Expect(drainEvents()).To(ConsistOf(HavePrefix("Normal " + ReasonStorageSizeApplied)))
 
 		Expect(getPVC("data-db-0").UID).To(Equal(uid))
@@ -196,7 +352,7 @@ var _ = Describe("Cluster storage expansion", func() {
 	It("reports a StorageClass that does not allow expansion", func() {
 		start(fixed)
 		drainEvents()
-		resize("20Gi")
+		resize(grown)
 		res := reconcileOnce()
 		Expect(requestOf("data-db-0")).To(Equal("5Gi"))
 		expectCondition(metav1.ConditionFalse, ReasonExpansionNotAllowed, "storageclass")
@@ -217,11 +373,11 @@ var _ = Describe("Cluster storage expansion", func() {
 		}
 		Expect(k8sClient.Status().Update(ctx, quota)).To(Succeed())
 
-		resize("20Gi")
+		resize(grown)
 		// The admission plugin caches quotas.
 		Eventually(func(g Gomega) {
 			pvc := getPVC("data-db-0").DeepCopy()
-			pvc.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("20Gi")
+			pvc.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse(grown)
 			g.Expect(k8sClient.Update(ctx, pvc, client.DryRunAll)).To(MatchError(ContainSubstring("exceeded quota")))
 		}).Should(Succeed())
 		reconcileOnce()
@@ -231,13 +387,13 @@ var _ = Describe("Cluster storage expansion", func() {
 		Expect(k8sClient.Delete(ctx, quota)).To(Succeed())
 		Eventually(func(g Gomega) {
 			reconcileOnce()
-			g.Expect(requestOf("data-db-0")).To(Equal("20Gi"))
+			g.Expect(requestOf("data-db-0")).To(Equal(grown))
 		}).Should(Succeed())
 	})
 
 	It("reports an error of the storage driver", func() {
 		start(expandable)
-		resize("20Gi")
+		resize(grown)
 		reconcileOnce()
 		setCapacity("data-db-0", "5Gi", corev1.PersistentVolumeClaimCondition{
 			Type: corev1.PersistentVolumeClaimControllerResizeError, Status: corev1.ConditionTrue, Message: "pool is full"})
@@ -263,24 +419,13 @@ var _ = Describe("Cluster storage expansion", func() {
 	It("expands standby volumes, also one added later at the original size", func() {
 		cluster.Spec.Replicas = 2
 		start(expandable)
-		slotArg := func() string {
-			GinkgoHelper()
-			sts := &appsv1.StatefulSet{}
-			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), sts)).To(Succeed())
-			for _, a := range sts.Spec.Template.Spec.Containers[0].Args {
-				if len(a) > 22 && a[:22] == "max_slot_wal_keep_size" {
-					return a
-				}
-			}
-			return ""
-		}
 		Expect(slotArg()).To(Equal("max_slot_wal_keep_size=1280MB"))
 
-		resize("20Gi")
+		resize(grown)
 		reconcileOnce()
 		By("keeping the derived setting until the volume really has the size")
 		Expect(slotArg()).To(Equal("max_slot_wal_keep_size=1280MB"))
-		setCapacity("data-db-0", "20Gi")
+		setCapacity("data-db-0", grown)
 		reconcileOnce()
 		Expect(slotArg()).To(Equal("max_slot_wal_keep_size=5120MB"))
 		expectCondition(metav1.ConditionTrue, ReasonStorageSizeApplied, "")
@@ -291,19 +436,28 @@ var _ = Describe("Cluster storage expansion", func() {
 		expectCondition(metav1.ConditionFalse, ReasonVolumePending, "data-db-1")
 		setCapacity("data-db-1", "5Gi")
 		reconcileOnce()
-		Expect(requestOf("data-db-1")).To(Equal("20Gi"))
+		Expect(requestOf("data-db-1")).To(Equal(grown))
 		expectCondition(metav1.ConditionFalse, ReasonResizing, "data-db-1")
-		setCapacity("data-db-1", "20Gi")
+		setCapacity("data-db-1", grown)
 		reconcileOnce()
 		expectCondition(metav1.ConditionTrue, ReasonStorageSizeApplied, "")
 	})
 
+	It("retries while the TLS Secret is missing", func() {
+		start(fixed)
+		cluster.Spec.TLS = &postgresv1alpha1.ClusterTLSSpec{SecretName: "no-such-secret"}
+		resize(grown)
+		res := reconcileOnce()
+		expectCondition(metav1.ConditionFalse, ReasonExpansionNotAllowed, "")
+		Expect(res.RequeueAfter).To(And(BeNumerically(">", 0), BeNumerically("<=", storageRecheck)))
+	})
+
 	It("expands the volume while the TLS Secret is missing", func() {
 		start(expandable)
-		cluster.Spec.TLS = &postgresv1alpha1.ClusterTLSSpec{SecretName: "missing"}
-		resize("20Gi")
+		cluster.Spec.TLS = &postgresv1alpha1.ClusterTLSSpec{SecretName: "no-such-secret"}
+		resize(grown)
 		reconcileOnce()
-		Expect(requestOf("data-db-0")).To(Equal("20Gi"))
+		Expect(requestOf("data-db-0")).To(Equal(grown))
 		expectCondition(metav1.ConditionFalse, ReasonResizing, "")
 	})
 

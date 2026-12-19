@@ -525,7 +525,7 @@ func applyPgbackrestTemplate(cluster *postgresv1alpha1.Cluster, backup *postgres
 	env := append(pgbackrestRepoEnv(backup), pgbackrestPGEnv(cluster, layout)...)
 	// Bound the WAL that piles up while archiving fails: pgBackRest drops
 	// (and reports) WAL beyond it instead of filling the data volume.
-	env = append(env, envVar("PGBACKREST_ARCHIVE_PUSH_QUEUE_MAX", strconv.FormatInt(archivePushQueueMax(backup, cluster), 10)))
+	env = append(env, envVar(envArchivePushQueueMax, strconv.FormatInt(archivePushQueueMax(backup, cluster), 10)))
 	container.Env = append(container.Env, env...)
 	caVolumes, caMounts := s3CAVolume(backup)
 	// The socket directory and /tmp are the postgres container's writable

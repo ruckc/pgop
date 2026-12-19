@@ -143,7 +143,7 @@ Each standby streams over its own physical replication slot
 `pgop_replica_<n>`, created by the operator on the primary, so the primary
 keeps the WAL a standby still needs. To keep a standby that is down for a long
 time from filling the primary's disk, `max_slot_wal_keep_size` defaults to a
-quarter of `spec.storage.size` (at least 64MB). Set it in `spec.parameters`
+quarter of the volume size (at least 64MB). Set it in `spec.parameters`
 to override it (`-1` = unlimited). When a slot exceeds it, PostgreSQL
 invalidates the slot and that standby must be re-cloned (see
 [Re-cloning a standby](#re-cloning-a-standby)).

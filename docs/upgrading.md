@@ -135,9 +135,14 @@ Keep them if you use them, or delete them as well.
   Warning event) when the volumes cannot have the size of the spec, also when
   the spec is smaller than the volume.
 - The defaults of `max_slot_wal_keep_size` (replicated Clusters) and
-  `archivePushQueueMax` (physical backups) are now a quarter of the volume's
-  real size when that is smaller than `spec.storage.size`. Only Clusters in that
-  state restart: once on the upgrade, and once more when the volume has grown.
+  `archivePushQueueMax` (physical backups) are now a quarter of the size the
+  volume really has, not of `spec.storage.size`. Only Clusters where the two
+  differ are affected, and their pods may restart once. If the spec is larger and the
+  volume **cannot** be expanded, the limits get smaller: a standby that is
+  further behind must then be re-cloned, and WAL still waiting to be archived
+  beyond the limit is dropped. Check both before the upgrade, or set the two
+  values yourself.
+- A standby's volume is expanded to the size of the primary's if it is smaller.
 
 See [Growing the storage](user-guide/clusters.md#growing-the-storage).
 
