@@ -65,6 +65,81 @@ func RegisterBackupTests() {
 		SetDefaultEventuallyTimeout(5 * time.Minute)
 		SetDefaultEventuallyPollingInterval(5 * time.Second)
 
+		It("holds a schedule rule's CronJobs until DTSTART, then runs its first occurrence", func() {
+			// Every minute, starting three minutes from now: without the hold
+			// the CronJob would run the minutes before DTSTART.
+			first := time.Now().UTC().Truncate(time.Minute).Add(3 * time.Minute)
+			minutes := make([]string, 60)
+			for i := range minutes {
+				minutes[i] = fmt.Sprint(i)
+			}
+			backupYAML := fmt.Sprintf(`
+apiVersion: pgop.ruck.io/v1alpha1
+kind: Backup
+metadata:
+  name: myapp-rrule
+  namespace: %s
+spec:
+  type: logical
+  databaseRef:
+    name: myapp
+  scheduleRule: |
+    DTSTART:%sZ
+    RRULE:FREQ=HOURLY;BYMINUTE=%s
+  destination:
+    type: s3
+    s3:
+      bucket: pgop-backups
+      prefix: myapp-rrule
+      region: us-east-1
+      endpoint: http://rustfs.%s.svc.cluster.local:9000
+      credentialsSecretRef:
+        name: rustfs-credentials
+`, namespace, first.Format("20060102T150405"), strings.Join(minutes, ","), rustfsNamespace)
+			applyCmd := exec.Command("kubectl", "apply", "-f", "-")
+			applyCmd.Stdin = newStringReader(backupYAML)
+			_, err := utils.Run(applyCmd)
+			Expect(err).NotTo(HaveOccurred(), "Failed to apply Backup CR")
+			DeferCleanup(func() {
+				_, _ = utils.Run(exec.Command("kubectl", "delete", "backup.pgop.ruck.io", "myapp-rrule",
+					"-n", namespace, "--ignore-not-found"))
+			})
+
+			By("checking the CronJob is held until the first run")
+			Eventually(func(g Gomega) {
+				out, err := utils.Run(exec.Command("kubectl", "get", "cronjob", "myapp-rrule-schema", "-n", namespace,
+					"-o", `jsonpath={.spec.suspend} {.spec.timeZone} {.metadata.annotations.pgop\.ruck\.io/held-until}`))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(out).To(Equal("true Etc/UTC " + first.Format(time.RFC3339)))
+			}, time.Minute).Should(Succeed())
+
+			By("checking the first Job is the first occurrence, and none ran before it")
+			jobTimes := func(g Gomega) []string {
+				out, err := utils.Run(exec.Command("kubectl", "get", "jobs", "-n", namespace, "-o",
+					`jsonpath={range .items[?(@.metadata.ownerReferences[0].name=="myapp-rrule-schema")]}`+
+						`{.metadata.annotations.batch\.kubernetes\.io/cronjob-scheduled-timestamp}{"\n"}{end}`))
+				g.Expect(err).NotTo(HaveOccurred())
+				return strings.Fields(out)
+			}
+			Consistently(func(g Gomega) {
+				g.Expect(jobTimes(g)).To(BeEmpty())
+			}, time.Until(first)-5*time.Second, 10*time.Second).Should(Succeed())
+			Eventually(func(g Gomega) {
+				times := jobTimes(g)
+				g.Expect(times).NotTo(BeEmpty())
+				for _, t := range times {
+					scheduled, err := time.Parse(time.RFC3339, t)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(scheduled).NotTo(BeTemporally("<", first), "a Job ran before DTSTART")
+				}
+				g.Expect(times).To(ContainElement(first.Format(time.RFC3339)))
+			}, 3*time.Minute, 5*time.Second).Should(Succeed())
+			out, err := utils.Run(exec.Command("kubectl", "get", "cronjob", "myapp-rrule-schema", "-n", namespace,
+				"-o", `jsonpath={.spec.suspend}{.metadata.annotations.pgop\.ruck\.io/held-until}`))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(Equal("false"))
+		})
+
 		It("should create CronJobs and successfully upload backup artifacts to S3", func() {
 			By("applying the Backup CR")
 			backupYAML := fmt.Sprintf(`

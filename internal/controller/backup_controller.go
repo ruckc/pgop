@@ -168,7 +168,7 @@ func (r *BackupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	var requeue time.Duration
 	if !held.IsZero() {
 		// Lift the hold at the first run (see holdCronJob).
-		requeue = max(time.Until(held), time.Second)
+		requeue = max(time.Until(held.Add(holdRelease)), time.Second)
 	}
 	if backup.Spec.Type == postgresv1alpha1.BackupTypePhysical && (requeue == 0 || requeue > time.Minute) {
 		// Refresh the mirrored WALArchiving condition.
@@ -201,17 +201,18 @@ func (r *BackupReconciler) reconcileLogicalBackup(ctx context.Context, backup *p
 	}
 
 	clusterSecretName := cluster.Name + "-credentials"
+	now := time.Now()
 
 	for _, runType := range []postgresv1alpha1.BackupRunType{
 		postgresv1alpha1.BackupRunTypeSchema,
 		postgresv1alpha1.BackupRunTypeData,
 	} {
-		if err := r.reconcileLogicalCronJob(ctx, backup, cluster, database, clusterSecretName, schedule, runType); err != nil {
+		if err := r.reconcileLogicalCronJob(ctx, backup, cluster, database, clusterSecretName, schedule, runType, now); err != nil {
 			return time.Time{}, err
 		}
 	}
 
-	return schedule.holdUntil(time.Now()), nil
+	return schedule.holdUntil(now), nil
 }
 
 func (r *BackupReconciler) reconcileLogicalCronJob(
@@ -222,6 +223,7 @@ func (r *BackupReconciler) reconcileLogicalCronJob(
 	clusterSecretName string,
 	schedule backupSchedule,
 	runType postgresv1alpha1.BackupRunType,
+	now time.Time,
 ) error {
 	cronName := fmt.Sprintf("%s-%s", backup.Name, string(runType))
 
@@ -372,7 +374,7 @@ echo "Uploaded to $DEST"
 		return err
 	}
 
-	return r.applyCronJob(ctx, cronjob, schedule.holdUntil(time.Now()))
+	return r.applyCronJob(ctx, cronjob, schedule.holdUntil(now))
 }
 
 // applyCronJob creates the CronJob, or converges an existing one onto the

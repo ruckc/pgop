@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -60,6 +61,12 @@ var _ = Describe("Backup schedule rules", func() {
 		Entry("lower case, CRLF and RRULE first", "rrule:freq=weekly;byday=fr\r\ndtstart;tzid=America/New_York:20260105T010000\r\n",
 			"0 1 * * 5", "America/New_York"),
 		Entry("INTERVAL=1 and BYSECOND=0", londonStart+"RRULE:FREQ=DAILY;INTERVAL=1;BYSECOND=0", "15 2 * * *", "Europe/London"),
+		Entry("INTERVAL=01, BYSECOND=00 and a trailing semicolon", londonStart+"RRULE:FREQ=DAILY;INTERVAL=01;BYSECOND=00;", "15 2 * * *", "Europe/London"),
+		Entry("folded lines", "DTSTART;TZID=Europe/London:2026\r\n 0105T021500\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,\r\n\tTU", "15 2 * * 1,2", "Europe/London"),
+		Entry("quoted TZID, lower-case t and z", "DTSTART;TZID=\"Europe/London\":20260105t021500\nRRULE:FREQ=DAILY", "15 2 * * *", "Europe/London"),
+		Entry("lower-case UTC z", "DTSTART:20260105t030000z\nRRULE:FREQ=DAILY", "0 3 * * *", "Etc/UTC"),
+		Entry("yearly on listed days of listed months", londonStart+"RRULE:FREQ=YEARLY;BYMONTH=6;BYMONTHDAY=1,15", "15 2 1,15 6 *", "Europe/London"),
+		Entry("DTSTART in the repeated hour", "DTSTART;TZID=Europe/London:20261025T013000\nRRULE:FREQ=DAILY", "30 1 * * *", "Europe/London"),
 	)
 
 	DescribeTable("refuses rules a CronJob cannot run exactly",
@@ -93,6 +100,10 @@ var _ = Describe("Backup schedule rules", func() {
 		Entry("a part twice", londonStart+"RRULE:FREQ=DAILY;BYHOUR=1;BYHOUR=2", "BYHOUR twice"),
 		Entry("a rule that never runs", londonStart+"RRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30", "never runs"),
 		Entry("a malformed part", londonStart+"RRULE:FREQ=DAILY;BYHOUR", "not NAME=VALUE"),
+		Entry("DTSTART in the skipped hour", "DTSTART;TZID=America/New_York:20260308T023000\nRRULE:FREQ=DAILY", "does not exist in America/New_York"),
+		Entry("YEARLY with BYMONTHDAY, no BYMONTH", londonStart+"RRULE:FREQ=YEARLY;BYMONTHDAY=1", "needs BYMONTH"),
+		Entry("YEARLY with BYDAY, no BYMONTH", londonStart+"RRULE:FREQ=YEARLY;BYDAY=MO", "needs BYMONTH"),
+		Entry("INTERVAL=02", londonStart+"RRULE:FREQ=DAILY;INTERVAL=02", "INTERVAL other than 1"),
 	)
 
 	It("keeps cron schedules and the default as they were", func() {
@@ -128,6 +139,14 @@ var _ = Describe("Backup schedule rules", func() {
 		s, err = parseScheduleRule("DTSTART;TZID=Europe/London:20270301T000000\nRRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(s.first).To(BeTemporally("==", time.Date(2028, 2, 29, 0, 0, 0, 0, london)))
+
+		By("skipping a time the clocks skip")
+		newYork, err := time.LoadLocation("America/New_York")
+		Expect(err).NotTo(HaveOccurred())
+		s, err = parseScheduleRule("DTSTART;TZID=America/New_York:20260307T030000\nRRULE:FREQ=DAILY;BYHOUR=2;BYMINUTE=30")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(s.cron).To(Equal("30 2 * * *"))
+		Expect(s.first).To(BeTemporally("==", time.Date(2026, 3, 9, 2, 30, 0, 0, newYork)), "8 March 02:30 does not exist")
 	})
 
 	It("holds a schedule until its first run", func() {
@@ -135,8 +154,9 @@ var _ = Describe("Backup schedule rules", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(s.holdUntil(s.start.Add(-time.Hour))).To(Equal(s.first))
 		Expect(s.holdUntil(s.start.Add(time.Hour))).To(Equal(s.first), "DTSTART passed, the first run not yet")
-		Expect(s.holdUntil(s.first)).To(BeZero())
-		Expect(backupSchedule{cron: "0 2 * * *"}.holdUntil(time.Now())).To(BeZero())
+		Expect(s.holdUntil(s.first)).To(Equal(s.first), "lifted a little after the first run, never before")
+		Expect(s.holdUntil(s.first.Add(holdRelease))).To(BeZero())
+		Expect(backupSchedule{cron: defaultLogicalSchedule}.holdUntil(time.Now())).To(BeZero())
 	})
 
 	Describe("holdCronJob", func() {
@@ -175,6 +195,15 @@ var _ = Describe("Backup schedule rules", func() {
 			Expect(holdCronJob(cj, until.Add(time.Hour))).To(BeTrue())
 			Expect(cj.Annotations).To(HaveKeyWithValue(annotationHeldUntil, "2030-01-01T03:00:00Z"))
 		})
+	})
+})
+
+var _ = Describe("CronJob spec hash", func() {
+	It("does not change for cron schedules, which set no timeZone", func() {
+		cj := &batchv1.CronJob{Spec: batchv1.CronJobSpec{Schedule: defaultLogicalSchedule, TimeZone: backupSchedule{cron: defaultLogicalSchedule}.timeZone}}
+		b, err := json.Marshal(cj.Spec)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(b)).NotTo(ContainSubstring("timeZone"))
 	})
 })
 
@@ -261,6 +290,40 @@ var _ = Describe("Backup schedule rules (envtest)", func() {
 		Expect(incr.Annotations).NotTo(HaveKey(annotationHeldUntil))
 		Expect(incr.Spec.Schedule).To(Equal("0 23 * * *"))
 		Expect(incr.Spec.TimeZone).To(HaveValue(Equal("Europe/Paris")))
+	})
+
+	It("holds the logical CronJobs until the rule's first run and requeues for it", func() {
+		first := time.Now().UTC().Add(3 * time.Hour).Truncate(time.Minute)
+		Expect(k8sClient.Create(ctx, &postgresv1alpha1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "rrulelog-" + suffix, Namespace: ns},
+			Spec:       postgresv1alpha1.ClusterSpec{Image: DefaultPostgresImage},
+		})).To(Succeed())
+		Expect(k8sClient.Create(ctx, &postgresv1alpha1.Database{
+			ObjectMeta: metav1.ObjectMeta{Name: "rrulelog-db-" + suffix, Namespace: ns},
+			Spec: postgresv1alpha1.DatabaseSpec{
+				ClusterRef: postgresv1alpha1.ClusterReference{Name: "rrulelog-" + suffix},
+			},
+		})).To(Succeed())
+		backup := &postgresv1alpha1.Backup{
+			ObjectMeta: metav1.ObjectMeta{Name: "rrulelog-backup-" + suffix, Namespace: ns},
+			Spec: postgresv1alpha1.BackupSpec{
+				Type:         postgresv1alpha1.BackupTypeLogical,
+				DatabaseRef:  &postgresv1alpha1.ClusterReference{Name: "rrulelog-db-" + suffix},
+				ScheduleRule: "DTSTART:" + first.Format("20060102T150405") + "Z\nRRULE:FREQ=DAILY",
+				Destination:  physicalBackupSpec("unused").Destination,
+			},
+		}
+		Expect(k8sClient.Create(ctx, backup)).To(Succeed())
+		res, cond := reconcileBackup(backup)
+		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(cond.Message).To(ContainSubstring(first.Format(time.RFC3339)))
+		Expect(res.RequeueAfter).To(BeNumerically("~", time.Until(first.Add(holdRelease)), 5*time.Second))
+		for _, runType := range []string{"schema", "data"} {
+			cj := cronJob(backup.Name + "-" + runType)
+			Expect(cj.Spec.Schedule).To(Equal(fmt.Sprintf("%d %d * * *", first.Minute(), first.Hour())))
+			Expect(cj.Spec.TimeZone).To(HaveValue(Equal("Etc/UTC")))
+			Expect(cj.Spec.Suspend).To(HaveValue(BeTrue()))
+		}
 	})
 
 	It("reports a rule it cannot run as Invalid", func() {

@@ -65,6 +65,7 @@ A schedule is an [RFC 5545](https://www.rfc-editor.org/rfc/rfc5545#section-3.3.1
 recurrence (the iCalendar format), in two lines: `DTSTART` with a time zone,
 then `RRULE`:
 
+<!-- pgop-validate: skip (fields of both Backup types) -->
 ```yaml
 scheduleRule: |                       # logical
   DTSTART;TZID=America/New_York:20260105T013000
@@ -95,21 +96,29 @@ zone's daylight-saving changes. `kubectl get cronjob` shows what a rule became.
   (an IANA zone) or a UTC time, `DTSTART:YYYYMMDDTHHMMSSZ`. Seconds must be `00`.
   It gives the time, and for a weekly, monthly or yearly rule the weekday or
   date, that `BYHOUR`, `BYMINUTE`, `BYDAY`, `BYMONTHDAY` and `BYMONTH` do not
-  set, as RFC 5545 says.
-- **No backup runs before `DTSTART`.** While the rule's first run is still
-  ahead, pgop keeps its CronJobs suspended (`spec.suspend: true`, annotation
+  set, as RFC 5545 says. A `DTSTART` in the hour the clocks skip for daylight
+  saving is refused.
+- **No backup runs before `DTSTART`.** The first run is the first time at or
+  after `DTSTART` that matches the rule (`DTSTART` itself only if it matches).
+  While it is still ahead, pgop keeps its CronJobs suspended (`spec.suspend: true`, annotation
   `pgop.ruck.io/held-until`) and says so in the Backup's `Available` message.
-  At the first run it resumes them, and the CronJob runs that backup at once.
+  A few seconds after the first run's time it resumes them, and the CronJob
+  runs that backup at once.
   pgop resumes only the CronJobs it suspended: a CronJob you suspended stays
-  suspended. To keep a held CronJob suspended beyond its first run, suspend
-  it and remove the annotation.
+  suspended. A held CronJob is already suspended, so to keep it suspended
+  beyond its first run, remove the annotation too.
+- Removing a rule (or moving its `DTSTART` into the past) while its CronJobs
+  are held resumes them at once, and the CronJob controller then runs the
+  most recent time it missed while suspended right away. After a long hold of
+  a frequent schedule it also reports a `TooManyMissedTimes` warning event;
+  that is harmless.
 - **Only rules a CronJob runs exactly are accepted.** Anything else makes the
   Backup `Available=False` with reason `Invalid` and a message that names the
   part, and its CronJobs are left as they were:
 
   | Accepted | Refused |
   |----------|---------|
-  | `FREQ` `HOURLY`, `DAILY`, `WEEKLY`, `MONTHLY`, `YEARLY` | `MINUTELY`, `SECONDLY` |
+  | `FREQ` `HOURLY`, `DAILY`, `WEEKLY`, `MONTHLY`, `YEARLY` | `MINUTELY`, `SECONDLY`; `YEARLY` with `BYDAY` or `BYMONTHDAY` but no `BYMONTH` (use `MONTHLY` or `WEEKLY`) |
   | `INTERVAL=1` | other intervals: list the hours or days instead |
   | `BYMINUTE`, `BYHOUR`, `BYMONTH` | `BYSECOND` other than 0, `BYSETPOS`, `BYWEEKNO`, `BYYEARDAY` |
   | `BYDAY` with plain weekdays (`MO,FR`) | weekdays with a number (`1MO`, `-1FR`) |
@@ -128,7 +137,8 @@ zone's daylight-saving changes. `kubectl get cronjob` shows what a rule became.
   then ignored. The cron fields keep working, in the kube-controller-manager's
   time zone and without a start.
 - Suspending a CronJob yourself (`kubectl patch cronjob ... -p '{"spec":{"suspend":true}}'`)
-  is kept across reconciles and operator upgrades.
+  is kept across reconciles and operator upgrades, except while it is held
+  (see above).
 
 ## Physical backups (pgBackRest)
 

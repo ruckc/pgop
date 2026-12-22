@@ -40,7 +40,9 @@ func matches(values []int, v int) bool {
 
 // firstRun is the first time at or after from (in loc) the fields match, or
 // false if there is none within eight years (the longest gap between 29
-// Februaries). Never both day-of-month and weekday are restricted.
+// Februaries). Never both day-of-month and weekday are restricted. A wall
+// time the clocks skip (daylight saving) is not a match: time.Date would
+// move it to another hour, which the CronJob does not run at.
 func (f cronFields) firstRun(from time.Time) (time.Time, bool) {
 	minutes, hours := orAll(f[0], 60), orAll(f[1], 24)
 	day := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, from.Location())
@@ -49,6 +51,9 @@ func (f cronFields) firstRun(from time.Time) (time.Time, bool) {
 			for _, h := range hours {
 				for _, m := range minutes {
 					t := time.Date(day.Year(), day.Month(), day.Day(), h, m, 0, 0, day.Location())
+					if t.Hour() != h || t.Minute() != m || t.Day() != day.Day() {
+						continue
+					}
 					if !t.Before(from) {
 						return t, true
 					}
@@ -92,6 +97,8 @@ var weekdayCodes = map[string]int{"SU": 0, "MO": 1, "TU": 2, "WE": 3, "TH": 4, "
 // backup schedule that ends silently is a trap.
 func parseScheduleRule(text string) (backupSchedule, error) {
 	var dtstart, rrule string
+	// RFC 5545 3.1: a line break followed by a space or tab continues the line.
+	text = strings.NewReplacer("\r\n ", "", "\r\n\t", "", "\n ", "", "\n\t", "").Replace(text)
 	for line := range strings.Lines(text) {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -110,6 +117,7 @@ func parseScheduleRule(text string) (backupSchedule, error) {
 				return backupSchedule{}, errors.New("schedule rule has more than one RRULE; use one Backup per rule")
 			}
 			_, rrule, _ = strings.Cut(line, ":")
+			rrule = strings.TrimSuffix(rrule, ";")
 		default:
 			return backupSchedule{}, fmt.Errorf("schedule rule line %q is not supported (only DTSTART and RRULE)", line)
 		}
@@ -149,7 +157,7 @@ func parseDTSTART(line string) (time.Time, string, error) {
 		switch strings.ToUpper(key) {
 		case "DTSTART":
 		case "TZID":
-			zone = val
+			zone = strings.Trim(val, "\"")
 		case "VALUE":
 			if !strings.EqualFold(val, "DATE-TIME") {
 				return time.Time{}, "", fmt.Errorf("DTSTART must be a date-time, not %s", val)
@@ -158,6 +166,7 @@ func parseDTSTART(line string) (time.Time, string, error) {
 			return time.Time{}, "", fmt.Errorf("DTSTART parameter %q is not supported", param)
 		}
 	}
+	value = strings.ToUpper(value)
 	utc := strings.HasSuffix(value, "Z")
 	switch {
 	case utc && zone != "":
@@ -178,6 +187,11 @@ func parseDTSTART(line string) (time.Time, string, error) {
 	}
 	if start.Second() != 0 {
 		return time.Time{}, "", errors.New("DTSTART seconds must be 00: a CronJob runs on whole minutes")
+	}
+	if start.Format("20060102T150405") != value {
+		// time.ParseInLocation moved a wall time the clocks skip; the rule's
+		// times of day come from DTSTART, so that would shift every run.
+		return time.Time{}, "", fmt.Errorf("DTSTART %s does not exist in %s (the clocks skip it for daylight saving); pick another time", value, zone)
 	}
 	return start, zone, nil
 }
@@ -206,7 +220,7 @@ func parseRRULE(rule string) (rruleParts, error) {
 		case "FREQ":
 			p.freq = strings.ToUpper(val)
 		case "INTERVAL":
-			if val != "1" {
+			if n, convErr := strconv.Atoi(val); convErr != nil || n != 1 {
 				err = errors.New("INTERVAL other than 1 is not supported: a CronJob cannot count periods from DTSTART; list the hours or days instead")
 			}
 		case "WKST":
@@ -227,7 +241,7 @@ func parseRRULE(rule string) (rruleParts, error) {
 		case "COUNT", "UNTIL":
 			err = fmt.Errorf("%s is not supported: a backup schedule must not end; delete or suspend the Backup instead", key)
 		case "BYSECOND":
-			if val != "0" {
+			if n, convErr := strconv.Atoi(val); convErr != nil || n != 0 {
 				err = errors.New("BYSECOND is not supported: a CronJob runs on whole minutes")
 			}
 		default:
@@ -267,6 +281,11 @@ func rruleToCron(rule string, start time.Time) (cronFields, error) {
 			monthDay = []int{start.Day()}
 		}
 	case "YEARLY":
+		if len(p.months) == 0 && (len(p.wdays) > 0 || len(p.monthDays) > 0) {
+			// RFC 5545 expands BYDAY and BYMONTHDAY over the whole year here
+			// (every month), which readers rarely expect from YEARLY.
+			return cronFields{}, errors.New("FREQ=YEARLY with BYDAY or BYMONTHDAY needs BYMONTH; for every month use FREQ=MONTHLY or FREQ=WEEKLY")
+		}
 		if len(p.wdays) == 0 && len(p.monthDays) == 0 {
 			monthDay = []int{start.Day()}
 			if len(p.months) == 0 {
@@ -339,11 +358,17 @@ func weekdayList(val string) ([]int, error) {
 	return out, nil
 }
 
-// holdUntil is when a CronJob for this schedule may first run: the rule's
-// first occurrence (at or after DTSTART) while it is still ahead of now,
-// else zero. Until then the CronJob is kept suspended (see holdCronJob).
+// holdRelease is how long after the first run the hold is lifted. Lifting it
+// late is harmless (the CronJob controller runs the first occurrence as a
+// missed schedule); lifting it early, by clock skew between the operator
+// and the kube-controller-manager, would run an occurrence before DTSTART.
+const holdRelease = 10 * time.Second
+
+// holdUntil is the rule's first occurrence (at or after DTSTART) while the
+// hold on its CronJobs lasts, that is until holdRelease after it, else zero.
+// Until then the CronJobs are kept suspended (see holdCronJob).
 func (s backupSchedule) holdUntil(now time.Time) time.Time {
-	if s.first.IsZero() || !now.Before(s.first) {
+	if s.first.IsZero() || !now.Before(s.first.Add(holdRelease)) {
 		return time.Time{}
 	}
 	return s.first

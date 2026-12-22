@@ -140,6 +140,11 @@ Keep them if you use them, or delete them as well.
   `physical.incrementalSchedule` (`0 2 * * 1-6`) on new Backups. The
   operator applies the same defaults, so the CronJobs are the same; only the
   stored Backup no longer shows them.
+- **Downgrading** to an older operator turns a Backup with a rule back into
+  the default (or deprecated cron) schedule, in the kube-controller-manager's
+  time zone, and leaves CronJobs that wait for their rule's first run
+  suspended for good (`kubectl get cronjob -o yaml` shows the annotation
+  `pgop.ruck.io/held-until`): resume them yourself.
 
 See [Backups → Schedules](user-guide/backups.md#schedules).
 
