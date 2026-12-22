@@ -330,20 +330,41 @@ The data directory is a directory inside the volume (`/var/lib/postgresql/18/doc
 on PostgreSQL 18 and later, `/var/lib/postgresql/data/pgdata` on 16 and 17),
 which PostgreSQL creates as its own user. The volume itself must be writable
 for the pod's group (`fsGroup`, which most storage applies) or for everyone.
+For storage that ignores `fsGroup` and hands out a directory only root can
+write, create a new PostgreSQL 16 or 17 Cluster with the annotation
+`pgop.ruck.io/data-layout: VolumeRoot`: its data directory is then the
+volume's root, with the root container below.
 
 Two cases still need the `volume-permissions` init container. It runs as root
 with all capabilities dropped except `CHOWN`, `FOWNER` and `DAC_OVERRIDE`, so
 `restricted` refuses the pods and the namespace needs `baseline`:
 
-- PostgreSQL 16 and 17 Clusters created before pgop v1.6.0, whose data
-  directory is the volume's root. They keep that layout; moving the data to
-  a new Cluster (for example while upgrading to PostgreSQL 18) ends it.
+- PostgreSQL 16 and 17 Clusters whose data directory is the volume's root:
+  those created before pgop v1.6.0, or on a volume without the
+  `pgop.ruck.io/data-layout: Subdirectory` annotation, or with the
+  `VolumeRoot` annotation. They keep that layout; moving the data to a new
+  Cluster (for example while upgrading to PostgreSQL 18) ends it.
 - A [UID/GID change](#changing-the-uid-and-gid) while it rolls out.
 
 The `PodSecurityRestricted` condition says which applies: `True` (reason
 `NoRootContainer`), or `False` with reason `DataAtVolumeRoot` or
 `OwnershipChange` and a Warning event. `status.dataLayout` is `Subdirectory`
 for a PostgreSQL 16 or 17 Cluster with the data directory inside the volume.
+
+The layout of a Cluster never changes once its StatefulSet exists:
+
+- The layout is decided when the StatefulSet is created. A retained volume keeps
+  the layout its PVC records in the annotation `pgop.ruck.io/data-layout`.
+  pgop sets it on the PVCs it creates. A copy of the volume (snapshot, clone,
+  re-bound PV) loses it unless you carry it over.
+- Pods with the data directory inside the volume first run the
+  `data-layout-check` init container. It runs as the postgres user without
+  capabilities, and stops the pod if the volume holds a data directory in the
+  other layout. Without it, PostgreSQL would start an empty database next to
+  that data.
+- A change of the PostgreSQL major version moves the data directory. pgop
+  refuses it and leaves the StatefulSet and its pods as they are (`Available`
+  turns `False` with the reason). pgop does not upgrade major versions.
 
 ### Choosing the UID and GID
 

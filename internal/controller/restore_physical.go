@@ -128,9 +128,12 @@ func (r *RestoreReconciler) resolvePhysicalRestore(ctx context.Context, restore 
 	if err := validatePhysicalBackupFor(backup, cluster); err != nil {
 		return nil, fmt.Errorf("%w: %w", errRestoreInvalid, err)
 	}
-	layout, err := resolvePostgresLayout(cluster)
-	if err != nil {
+	layout, err := clusterLayout(ctx, r.Client, cluster)
+	if errors.Is(err, errLayoutPending) {
 		return nil, fmt.Errorf("%w: %w", errRestoreInvalid, err)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return &physicalRestoreTarget{backup: backup, cluster: cluster, layout: layout, label: label}, nil
 }

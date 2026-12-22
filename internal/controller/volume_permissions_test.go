@@ -83,6 +83,16 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 		Expect(err).NotTo(HaveOccurred())
 		return r, nn
 	}
+	expectOnlyLayoutCheck := func(ics []corev1.Container) {
+		GinkgoHelper()
+		Expect(ics).To(HaveLen(1))
+		ic := ics[0]
+		Expect(ic.Name).To(Equal(dataLayoutCheckContainerName))
+		Expect(ic.SecurityContext.RunAsUser).To(BeNil())
+		Expect(*ic.SecurityContext.RunAsNonRoot).To(BeTrue())
+		Expect(ic.SecurityContext.Capabilities.Add).To(BeEmpty())
+		Expect(ic.VolumeMounts).To(ConsistOf(corev1.VolumeMount{Name: dataVolumeName, MountPath: legacyPGDATA, ReadOnly: true}))
+	}
 	podSecurity := func(nn types.NamespacedName) *metav1.Condition {
 		c := &postgresv1alpha1.Cluster{}
 		Expect(k8sClient.Get(ctx, nn, c)).To(Succeed())
@@ -95,7 +105,7 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 			sts := &appsv1.StatefulSet{}
 			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
 			spec := sts.Spec.Template.Spec
-			Expect(spec.InitContainers).To(BeEmpty())
+			expectOnlyLayoutCheck(spec.InitContainers)
 			Expect(templatePGDATA(sts)).To(Equal("/var/lib/postgresql/data/pgdata"))
 			Expect(spec.Containers[0].VolumeMounts).To(ContainElement(HaveField("MountPath", "/var/lib/postgresql/data")))
 			Expect(sts.Spec.VolumeClaimTemplates[0].Annotations).To(HaveKeyWithValue(AnnotationDataLayout, "Subdirectory"))
@@ -167,7 +177,7 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 		sts := &appsv1.StatefulSet{}
 		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
 		Expect(templatePGDATA(sts)).To(Equal("/var/lib/postgresql/data/pgdata"))
-		Expect(sts.Spec.Template.Spec.InitContainers).To(BeEmpty())
+		expectOnlyLayoutCheck(sts.Spec.Template.Spec.InitContainers)
 	})
 
 	It("does not add the init container for PG18", func() {
@@ -190,9 +200,6 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 			Expect(k8sClient.Get(ctx, nn, c)).To(Succeed())
 			c.Status.DataLayout = ""
 			Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
-			if !legacy {
-				By("and with the PVC gone, which would mean a new volume")
-			}
 			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
@@ -238,6 +245,141 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 		Expect(err).To(MatchError(ContainSubstring("postgresMajorVersion is 17 but image \"postgres:18\" is PostgreSQL 18")))
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), &appsv1.StatefulSet{})).NotTo(Succeed())
 	})
+
+	It("recreates the StatefulSet of a Cluster that ran with a contradicting postgresMajorVersion", func() {
+		name := fmt.Sprintf("test-volperm-%d", time.Now().UnixNano())
+		legacyVolume(name)
+		cluster := &postgresv1alpha1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ClusterNamespace},
+			Spec:       postgresv1alpha1.ClusterSpec{Image: DefaultPostgresImage, PostgresMajorVersion: new(int32(17))},
+		}
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		DeferCleanup(func() {
+			cluster.Finalizers = nil
+			_ = k8sClient.Update(ctx, cluster)
+			_ = k8sClient.Delete(ctx, cluster)
+		})
+		r := &ClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), sts)).To(Succeed())
+		Expect(templatePGDATA(sts)).To(Equal(legacyPGDATA))
+	})
+
+	It("gives backup and restore Jobs the layout of the StatefulSet, also before the status has it", func() {
+		for _, legacy := range []bool{true, false} {
+			_, nn := reconcileCluster(pg17Image, legacy)
+			c := &postgresv1alpha1.Cluster{}
+			Expect(k8sClient.Get(ctx, nn, c)).To(Succeed())
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			c.Status.DataLayout = ""
+			l, err := clusterLayout(ctx, k8sClient, c)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(l.PGDATA).To(Equal(templatePGDATA(sts)))
+		}
+		c := &postgresv1alpha1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "not-created", Namespace: ClusterNamespace},
+			Spec: postgresv1alpha1.ClusterSpec{Image: pg17Image}}
+		_, err := clusterLayout(ctx, k8sClient, c)
+		Expect(err).To(MatchError(errLayoutPending))
+		c.Spec.Image = DefaultPostgresImage
+		l, err := clusterLayout(ctx, k8sClient, c)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(l.PGDATA).To(Equal("/var/lib/postgresql/18/docker"))
+	})
+
+	It("never moves the data directory of an existing StatefulSet to another major version", func() {
+		for _, legacy := range []bool{true, false} {
+			r, nn := reconcileCluster(pg17Image, legacy)
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			pgdata, gen := templatePGDATA(sts), sts.Generation
+			c := &postgresv1alpha1.Cluster{}
+			Expect(k8sClient.Get(ctx, nn, c)).To(Succeed())
+			c.Spec.Image = DefaultPostgresImage
+			Expect(k8sClient.Update(ctx, c)).To(Succeed())
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).To(MatchError(ContainSubstring("pgop does not upgrade major versions")))
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(sts.Generation).To(Equal(gen))
+
+			By("going back to the old image")
+			Expect(k8sClient.Get(ctx, nn, c)).To(Succeed())
+			c.Spec.Image = pg17Image
+			Expect(k8sClient.Update(ctx, c)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(templatePGDATA(sts)).To(Equal(pgdata))
+			Expect(sts.Generation).To(Equal(gen))
+		}
+	})
+
+	It("refuses a PG18 Cluster on a volume with PG17 data in the subdirectory", func() {
+		name := fmt.Sprintf("test-volperm-%d", time.Now().UnixNano())
+		legacyVolume(name)
+		pvc := &corev1.PersistentVolumeClaim{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "data-" + name + "-0", Namespace: ClusterNamespace}, pvc)).To(Succeed())
+		pvc.Annotations = map[string]string{AnnotationDataLayout: "Subdirectory"}
+		Expect(k8sClient.Update(ctx, pvc)).To(Succeed())
+		cluster := &postgresv1alpha1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ClusterNamespace},
+			Spec:       postgresv1alpha1.ClusterSpec{Image: DefaultPostgresImage},
+		}
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		DeferCleanup(func() {
+			cluster.Finalizers = nil
+			_ = k8sClient.Update(ctx, cluster)
+			_ = k8sClient.Delete(ctx, cluster)
+		})
+		r := &ClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).To(MatchError(ContainSubstring("would not find it and start an empty database")))
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), &appsv1.StatefulSet{})).NotTo(Succeed())
+	})
+
+	It("keeps PGDATA at the volume's root for a new Cluster that asks for it", func() {
+		name := fmt.Sprintf("test-volperm-%d", time.Now().UnixNano())
+		cluster := &postgresv1alpha1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ClusterNamespace,
+				Annotations: map[string]string{AnnotationDataLayout: "VolumeRoot"}},
+			Spec: postgresv1alpha1.ClusterSpec{Image: pg16Image},
+		}
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		DeferCleanup(func() {
+			cluster.Finalizers = nil
+			_ = k8sClient.Update(ctx, cluster)
+			_ = k8sClient.Delete(ctx, cluster)
+		})
+		r := &ClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+		Expect(err).NotTo(HaveOccurred())
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), sts)).To(Succeed())
+		Expect(templatePGDATA(sts)).To(Equal(legacyPGDATA))
+		Expect(sts.Spec.Template.Spec.InitContainers).To(ConsistOf(HaveField("Name", volumePermissionsContainerName)))
+	})
+
+	DescribeTable("compares postgresMajorVersion only with images tagged by the PostgreSQL version",
+		func(image string, refused bool) {
+			c := &postgresv1alpha1.Cluster{Spec: postgresv1alpha1.ClusterSpec{Image: image, PostgresMajorVersion: new(int32(17))}}
+			if refused {
+				Expect(checkMajorMatchesImage(c)).To(HaveOccurred())
+			} else {
+				Expect(checkMajorMatchesImage(c)).To(Succeed())
+			}
+		},
+		Entry("official", "postgres:18", true),
+		Entry("official, matching", "postgres:17-trixie", false),
+		Entry("docker.io library", "docker.io/library/postgres:18.1", true),
+		Entry("registry with a port", "registry.local:5000/postgres:16", true),
+		Entry("pgop image", "ghcr.io/ruckc/pgop-postgres:18-2.60.1", true),
+		Entry("timescale", "timescale/timescaledb:2.17.2-pg17", false),
+		Entry("citus", "citusdata/citus:13.0.3-pg17", false),
+		Entry("postgis", "postgis/postgis:16-3.4", false),
+		Entry("digest only", "postgres@sha256:abc", false),
+	)
 
 	// The API server's Pod Security admission judges the generated pods.
 	Context("in a namespace that enforces the restricted Pod Security Standard", func() {

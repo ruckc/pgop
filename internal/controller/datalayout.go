@@ -18,7 +18,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -26,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	postgresv1alpha1 "github.com/ruckc/pgop/api/v1alpha1"
 )
@@ -43,6 +46,11 @@ import (
 // (resolvePostgresLayout).
 func (r *ClusterReconciler) resolveDataLayout(ctx context.Context, cluster *postgresv1alpha1.Cluster, sts *appsv1.StatefulSet) error {
 	major, err := resolvePostgresMajor(cluster)
+	if err == nil && major >= 18 && sts == nil {
+		if err := r.checkNoSubdirectoryData(ctx, cluster); err != nil {
+			return err
+		}
+	}
 	if err != nil || major >= 18 {
 		// The layout error is reported by reconcileStatefulSet.
 		cluster.Status.DataLayout = ""
@@ -52,11 +60,18 @@ func (r *ClusterReconciler) resolveDataLayout(ctx context.Context, cluster *post
 	if sts != nil {
 		subdirectory = templatePGDATA(sts) == subdirectoryPGDATA
 	} else {
+		// Uncached: a PVC created just before the Cluster must be seen.
+		// The data-layout-check init container catches a volume that
+		// appears later with data in the other layout.
+		var reader client.Reader = r.Client
+		if r.APIReader != nil {
+			reader = r.APIReader
+		}
 		pvc := &corev1.PersistentVolumeClaim{}
-		err := r.Get(ctx, types.NamespacedName{Name: dataPVCName(cluster), Namespace: cluster.Namespace}, pvc)
+		err := reader.Get(ctx, types.NamespacedName{Name: dataPVCName(cluster), Namespace: cluster.Namespace}, pvc)
 		switch {
 		case apierrors.IsNotFound(err):
-			subdirectory = true
+			subdirectory = cluster.Annotations[AnnotationDataLayout] != dataLayoutVolumeRoot
 		case err != nil:
 			return err
 		default:
@@ -70,6 +85,32 @@ func (r *ClusterReconciler) resolveDataLayout(ctx context.Context, cluster *post
 	return nil
 }
 
+// errLayoutPending: the data layout of a PG <= 17 Cluster is decided when its
+// StatefulSet is created, which has not happened yet.
+var errLayoutPending = errors.New("the Cluster's data directory is not known until its StatefulSet exists")
+
+// clusterLayout is resolvePostgresLayout for the Jobs of other controllers
+// (backups, restores): on PG <= 17 it reads PGDATA from the Cluster's
+// StatefulSet, which decides the layout, so it never depends on whether the
+// Cluster controller has written status.dataLayout yet.
+func clusterLayout(ctx context.Context, c client.Reader, cluster *postgresv1alpha1.Cluster) (postgresLayout, error) {
+	layout, err := resolvePostgresLayout(cluster)
+	if err != nil || layout.MountPath != legacyPGDATA {
+		return layout, err
+	}
+	sts := &appsv1.StatefulSet{}
+	if err := c.Get(ctx, types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}, sts); err != nil {
+		if apierrors.IsNotFound(err) {
+			return layout, errLayoutPending
+		}
+		return layout, err
+	}
+	if templatePGDATA(sts) == subdirectoryPGDATA {
+		return postgresLayout{MountPath: legacyPGDATA, PGDATA: subdirectoryPGDATA}, nil
+	}
+	return postgresLayout{MountPath: legacyPGDATA, PGDATA: legacyPGDATA}, nil
+}
+
 // statefulSetAndLayout returns the Cluster's StatefulSet (nil when it does
 // not exist) and resolves status.dataLayout from it.
 func (r *ClusterReconciler) statefulSetAndLayout(ctx context.Context, cluster *postgresv1alpha1.Cluster) (*appsv1.StatefulSet, error) {
@@ -78,6 +119,83 @@ func (r *ClusterReconciler) statefulSetAndLayout(ctx context.Context, cluster *p
 		return nil, err
 	}
 	return sts, r.resolveDataLayout(ctx, cluster, sts)
+}
+
+// checkNoSubdirectoryData refuses to create the StatefulSet of a PG >= 18
+// Cluster on a retained volume recorded to hold PG <= 17 data in the
+// subdirectory layout: PostgreSQL 18 would not find it and initialize an
+// empty database next to it.
+func (r *ClusterReconciler) checkNoSubdirectoryData(ctx context.Context, cluster *postgresv1alpha1.Cluster) error {
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	pvc := &corev1.PersistentVolumeClaim{}
+	err := reader.Get(ctx, types.NamespacedName{Name: dataPVCName(cluster), Namespace: cluster.Namespace}, pvc)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if pvc.Annotations[AnnotationDataLayout] == postgresv1alpha1.DataLayoutSubdirectory {
+		return fmt.Errorf("volume %s holds the data of PostgreSQL 17 or older (in %s); PostgreSQL 18 or later would not find it and start an empty database. "+
+			"Use the image of the version the data was written with; pgop does not upgrade major versions", pvc.Name, subdirectoryPGDATA)
+	}
+	return nil
+}
+
+// checkDataDirectoryKept refuses to move the data directory of an existing
+// StatefulSet, which happens when the PostgreSQL major version changes (the
+// layout depends on it). The new server would not find the data: it either
+// refuses to start or initializes an empty database next to it. The
+// StatefulSet is left as it is; its pods keep running.
+func checkDataDirectoryKept(sts *appsv1.StatefulSet, layout postgresLayout) error {
+	cur := templatePGDATA(sts)
+	if cur == "" || cur == layout.PGDATA {
+		return nil
+	}
+	return fmt.Errorf("the data directory of this Cluster is %s, and the spec would move it to %s (a PostgreSQL major version change). "+
+		"pgop does not upgrade major versions, so the StatefulSet is left unchanged: set spec.image and spec.postgresMajorVersion back, "+
+		"or move the data to a new Cluster", cur, layout.PGDATA)
+}
+
+// dataLayoutCheckScript fails the pod when the volume holds a data directory
+// in the other layout than the one this pod uses, before anything could
+// initialize an empty database next to it. It runs as the postgres user
+// without capabilities: it only looks.
+const dataLayoutCheckScript = `if [ "$PGDATA" = "$DATA_DIR" ]; then other="$DATA_DIR/pgdata"; else other="$DATA_DIR"; fi
+if [ -e "$other/PG_VERSION" ]; then
+  echo "pgop: the volume holds a PostgreSQL data directory in $other, but this Cluster uses $PGDATA; refusing to start so no empty database is created next to it." >&2
+  echo "pgop: the data layout recorded for this Cluster does not match its volume; see the pgop documentation on data layouts" >&2
+  exit 1
+fi`
+
+// dataLayoutCheckContainerName is the init container that runs
+// dataLayoutCheckScript.
+const dataLayoutCheckContainerName = "data-layout-check"
+
+// withDataLayoutCheck prepends the data-layout-check init container on
+// PG <= 17 with the subdirectory layout. Templates of the volume-root layout
+// (and PG >= 18) are left as they were, so existing Clusters do not restart;
+// a subdirectory there fails loudly anyway (initdb: not empty).
+func withDataLayoutCheck(layout postgresLayout, postgres corev1.Container, initContainers []corev1.Container) []corev1.Container {
+	if layout.PGDATA != subdirectoryPGDATA {
+		return initContainers
+	}
+	check := corev1.Container{
+		Name:    dataLayoutCheckContainerName,
+		Image:   postgres.Image,
+		Command: []string{shBin, "-c", dataLayoutCheckScript},
+		Env: []corev1.EnvVar{
+			{Name: "DATA_DIR", Value: layout.MountPath},
+			{Name: envPGData, Value: layout.PGDATA},
+		},
+		VolumeMounts:    []corev1.VolumeMount{{Name: dataVolumeName, MountPath: layout.MountPath, ReadOnly: true}},
+		Resources:       postgres.Resources,
+		SecurityContext: postgres.SecurityContext.DeepCopy(),
+	}
+	return append([]corev1.Container{check}, initContainers...)
 }
 
 // templatePGDATA is the PGDATA of a StatefulSet's postgresql container.
@@ -116,6 +234,18 @@ func checkMajorMatchesImage(cluster *postgresv1alpha1.Cluster) error {
 	if image == "" {
 		image = DefaultPostgresImage
 	}
+	// Only images whose tag is the PostgreSQL version: other images
+	// (timescale, citus, ...) tag their own version.
+	repo := image
+	if i := strings.IndexAny(repo, "@"); i >= 0 {
+		repo = repo[:i]
+	}
+	if i := strings.LastIndex(repo, ":"); i > strings.LastIndex(repo, "/") {
+		repo = repo[:i]
+	}
+	if name := repo[strings.LastIndex(repo, "/")+1:]; name != "postgres" && name != "pgop-postgres" {
+		return nil
+	}
 	if tag := parsePostgresMajor(image); tag != 0 && tag != int(*cluster.Spec.PostgresMajorVersion) {
 		return fmt.Errorf("spec.postgresMajorVersion is %d but image %q is PostgreSQL %d; set spec.image to a PostgreSQL %d image, or remove spec.postgresMajorVersion",
 			*cluster.Spec.PostgresMajorVersion, image, tag, *cluster.Spec.PostgresMajorVersion)
@@ -146,7 +276,7 @@ func (r *ClusterReconciler) setPodSecurityCondition(cluster *postgresv1alpha1.Cl
 				"A namespace that enforces the restricted Pod Security Standard refuses the pods; allow baseline until the change has rolled out."
 		} else {
 			cond.Reason = ReasonDataAtVolumeRoot
-			cond.Message = "The data directory is the root of the volume (created before pgop v1.6.0 on PostgreSQL 17 or older), so the volume-permissions init container runs as root to own it. " +
+			cond.Message = "The data directory is the root of the volume (PostgreSQL 17 or older, created before pgop v1.6.0 or on such a volume), so the volume-permissions init container runs as root to own it. " +
 				"A namespace that enforces the restricted Pod Security Standard refuses the pods. Move the data to a new Cluster (dump and restore, or upgrade to PostgreSQL 18), or allow baseline."
 		}
 	}

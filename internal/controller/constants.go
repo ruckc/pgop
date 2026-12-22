@@ -401,6 +401,9 @@ const (
 	// a subdirectory of the volume (status.dataLayout Subdirectory), so a
 	// Cluster recreated on a retained volume finds it.
 	AnnotationDataLayout = "pgop.ruck.io/data-layout"
+	// dataLayoutVolumeRoot as AnnotationDataLayout on a new Cluster keeps
+	// PGDATA of PG <= 17 at the volume's root (storage that ignores fsGroup).
+	dataLayoutVolumeRoot = "VolumeRoot"
 
 	// ConditionTypePodSecurityRestricted reports whether the pods meet the
 	// "restricted" Pod Security Standard: False while they need the root

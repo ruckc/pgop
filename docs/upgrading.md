@@ -135,15 +135,30 @@ Keep them if you use them, or delete them as well.
   writable for the pod's group (`fsGroup`) or for everyone, as PostgreSQL 18
   already needs. Storage that hands out a root-owned directory and ignores
   `fsGroup` cannot start a new 16 or 17 Cluster any more.
+  New 16 and 17 Clusters on such storage need the annotation
+  `pgop.ruck.io/data-layout: VolumeRoot`, which keeps the old layout.
 - **Existing Clusters do not change and do not restart.** Their StatefulSet
   decides the layout. A Cluster recreated on a retained volume keeps the layout
-  recorded on the volume (none: the volume's root, with the root container).
+  recorded on its PVC (none: the volume's root, with the root container).
+- New 16 and 17 Clusters run a `data-layout-check` init container (non-root,
+  no capabilities). It stops the pod if the volume holds data in the other
+  layout.
+- **A change of the PostgreSQL major version is refused** on an existing
+  Cluster, which keeps running unchanged. Before, the pods were moved to the
+  new version's data directory and either refused to start or started an empty
+  database. A new PostgreSQL 18 Cluster on a retained volume that holds 16 or
+  17 data in the subdirectory is refused too.
+- **Downgrading below this release is not supported** once a PostgreSQL 16 or
+  17 Cluster has been created with it: an older operator moves its data
+  directory back to the volume's root, and the pods stop starting (the data
+  stays on the volume).
 - A new `PodSecurityRestricted` condition on every Cluster says whether its pods
   need a root container and why.
 - A new Cluster whose `spec.postgresMajorVersion` contradicts the major version in
   the image tag (for example 17 with the default `postgres:18`) is refused with
   a clear error. Before, it ran the image's version in the other version's
-  layout. Existing Clusters are not checked.
+  layout. Only images named `postgres` or `pgop-postgres` are compared: others
+  tag their own version. Clusters with data on their volume are not checked.
 
 See [Pod security](user-guide/clusters.md#pod-security).
 

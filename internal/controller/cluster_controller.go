@@ -65,6 +65,10 @@ type ClusterReconciler struct {
 	// recorded.
 	Recorder events.EventRecorder
 
+	// APIReader reads the data PVC uncached when the data layout of a new
+	// StatefulSet is decided. Optional: the cached client otherwise.
+	APIReader client.Reader
+
 	// ProbeServerCertificate returns the DER certificate the server at addr
 	// presents. Optional; defaults to a real SSLRequest + TLS handshake. Tests
 	// override it since envtest runs no PostgreSQL.
@@ -1004,6 +1008,9 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	if replication {
 		initContainers, volumes = applyReplicationTemplate(sized, secret.Name, layout, &container, volumes)
 	}
+	// Before anything can initialize a database: the volume must not hold
+	// data in the other layout.
+	initContainers = withDataLayoutCheck(layout, container, initContainers)
 	owner := postgresOwner(postgresIDs(cluster))
 	withVolumePermissions := func(initContainers []corev1.Container, chownAll bool) []corev1.Container {
 		return append([]corev1.Container{
@@ -1014,6 +1021,9 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	sts := &appsv1.StatefulSet{}
 	err = r.Get(ctx, types.NamespacedName{Name: stsName, Namespace: cluster.Namespace}, sts)
 	if err == nil {
+		if err := checkDataDirectoryKept(sts, layout); err != nil {
+			return err
+		}
 		// Record the data owner before the template changes (see
 		// recordedDataOwner); while it is not the desired owner, the pods
 		// change the ownership of the whole volume before PostgreSQL starts.
@@ -1055,9 +1065,6 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		return nil
 	}
 	if !apierrors.IsNotFound(err) {
-		return err
-	}
-	if err := checkMajorMatchesImage(cluster); err != nil {
 		return err
 	}
 	replicas := desiredReplicas(cluster)
@@ -1198,7 +1205,9 @@ func (r *ClusterReconciler) detectExistingVolume(ctx context.Context, cluster *p
 			Reason:             ReasonNewVolume,
 			Message:            fmt.Sprintf("StatefulSet created without a pre-existing data PVC; %s will be provisioned fresh", pvcName),
 		})
-		return false, nil
+		// Only for new data: a Cluster that already ran keeps what it ran
+		// with when its StatefulSet is recreated.
+		return false, checkMajorMatchesImage(cluster)
 	}
 
 	msg := fmt.Sprintf("Starting on pre-existing PersistentVolumeClaim %s; PostgreSQL will reuse its existing data", pvcName)
