@@ -681,6 +681,14 @@ spec:
                   currentPrimary is the name of the pod running the primary (read-write)
                   instance. The Service "<cluster>" routes to this pod only.
                 type: string
+              dataLayout:
+                description: |-
+                  dataLayout is where the data directory of a PostgreSQL 17 or older
+                  Cluster sits on its volume, as decided when its StatefulSet was
+                  created: Subdirectory (PGDATA is the pgdata directory in the volume)
+                  or empty (PGDATA is the volume's root, which needs a root init
+                  container to own it; Clusters created by pgop before v1.6.0).
+                type: string
               endpoint:
                 description: endpoint is the internal service endpoint for connecting
                   to PostgreSQL
