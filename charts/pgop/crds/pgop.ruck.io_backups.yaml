@@ -251,8 +251,19 @@ spec:
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
                   fullSchedule:
-                    default: 0 2 * * 0
-                    description: fullSchedule is the cron schedule for full backups
+                    description: |-
+                      fullSchedule is the cron schedule for full backups.
+                      Deprecated: use fullScheduleRule. Ignored when fullScheduleRule is set.
+                    type: string
+                  fullScheduleRule:
+                    description: |-
+                      fullScheduleRule is when full backups run, as an RFC 5545 recurrence:
+                      a DTSTART line with a time zone and an RRULE line, for example
+                      "DTSTART;TZID=Europe/London:20260104T020000\nRRULE:FREQ=WEEKLY;BYDAY=SU".
+                      Only rules a CronJob runs exactly are accepted (see the backups guide).
+                      It takes precedence over fullSchedule. With neither, full backups run
+                      on Sundays at 02:00.
+                    maxLength: 1024
                     type: string
                   image:
                     description: |-
@@ -264,9 +275,18 @@ spec:
                       PostgreSQL image.
                     type: string
                   incrementalSchedule:
-                    default: 0 2 * * 1-6
-                    description: incrementalSchedule is the cron schedule for incremental
-                      backups
+                    description: |-
+                      incrementalSchedule is the cron schedule for incremental backups.
+                      Deprecated: use incrementalScheduleRule. Ignored when
+                      incrementalScheduleRule is set.
+                    type: string
+                  incrementalScheduleRule:
+                    description: |-
+                      incrementalScheduleRule is when incremental backups run, as an RFC 5545
+                      recurrence (see fullScheduleRule). It takes precedence over
+                      incrementalSchedule. With neither, incremental backups run Monday to
+                      Saturday at 02:00.
+                    maxLength: 1024
                     type: string
                   postgresImageIncludesPgbackrest:
                     description: |-
@@ -301,8 +321,21 @@ spec:
                     type: integer
                 type: object
               schedule:
-                description: schedule is the cron schedule for logical backups (schema
-                  + data share one schedule)
+                description: |-
+                  schedule is the cron schedule for logical backups (schema + data share
+                  one schedule).
+                  Deprecated: use scheduleRule. Ignored when scheduleRule is set.
+                type: string
+              scheduleRule:
+                description: |-
+                  scheduleRule is when logical backups run (schema and data dumps share
+                  it), as an RFC 5545 recurrence: a DTSTART line with a time zone and an
+                  RRULE line, for example
+                  "DTSTART;TZID=Europe/London:20260101T020000\nRRULE:FREQ=DAILY".
+                  Only rules a CronJob runs exactly are accepted (see the backups guide).
+                  It takes precedence over schedule. With neither, dumps run daily at
+                  02:00.
+                maxLength: 1024
                 type: string
               type:
                 description: 'type is the backup strategy: physical (pgBackRest) or
