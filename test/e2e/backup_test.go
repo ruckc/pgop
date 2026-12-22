@@ -66,12 +66,16 @@ func RegisterBackupTests() {
 		SetDefaultEventuallyPollingInterval(5 * time.Second)
 
 		It("holds a schedule rule's CronJobs until DTSTART, then runs its first occurrence", func() {
-			// Every minute, starting three minutes from now: without the hold
-			// the CronJob would run the minutes before DTSTART.
+			// The two minutes before DTSTART (three minutes from now) and
+			// DTSTART itself, each hour: without the hold the CronJob would run
+			// the two before DTSTART. The next run after DTSTART is about an
+			// hour later, so however late the hold is lifted, the missed run
+			// the CronJob controller starts is DTSTART's.
 			first := time.Now().UTC().Truncate(time.Minute).Add(3 * time.Minute)
-			minutes := make([]string, 60)
-			for i := range minutes {
-				minutes[i] = fmt.Sprint(i)
+			minutes := []string{
+				fmt.Sprint(first.Add(-2 * time.Minute).Minute()),
+				fmt.Sprint(first.Add(-time.Minute).Minute()),
+				fmt.Sprint(first.Minute()),
 			}
 			backupYAML := fmt.Sprintf(`
 apiVersion: pgop.ruck.io/v1alpha1
@@ -133,7 +137,10 @@ spec:
 					g.Expect(scheduled).NotTo(BeTemporally("<", first), "a Job ran before DTSTART")
 				}
 				g.Expect(times).To(ContainElement(first.Format(time.RFC3339)))
-			}, 3*time.Minute, 5*time.Second).Should(Succeed())
+			}, 3*time.Minute, 5*time.Second).Should(Succeed(), func() string {
+				out, _ := utils.Run(exec.Command("kubectl", "describe", "cronjob", "myapp-rrule-schema", "-n", namespace))
+				return out
+			})
 			out, err := utils.Run(exec.Command("kubectl", "get", "cronjob", "myapp-rrule-schema", "-n", namespace,
 				"-o", `jsonpath={.spec.suspend}{.metadata.annotations.pgop\.ruck\.io/held-until}`))
 			Expect(err).NotTo(HaveOccurred())
