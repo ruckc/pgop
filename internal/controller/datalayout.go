@@ -189,6 +189,10 @@ const dataLayoutCheckScript = `if ! [ -r "$DATA_DIR" ] || ! [ -x "$DATA_DIR" ]; 
   exit 1
 fi
 for other in $OTHER_DIRS; do
+  if [ -d "$other" ] && ! [ -x "$other" ]; then
+    echo "pgop: cannot look into $other as $(id -u):$(id -g), where the volume may hold a PostgreSQL data directory in another layout; refusing to start" >&2
+    exit 1
+  fi
   if [ -e "$other/PG_VERSION" ]; then
     echo "pgop: the volume holds a PostgreSQL data directory in $other, but this Cluster uses $PGDATA; refusing to start so no empty database is created next to it." >&2
     echo "pgop: the data layout recorded for this Cluster (or the PostgreSQL major version) does not match its volume; see the pgop documentation on data layouts" >&2

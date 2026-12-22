@@ -143,7 +143,9 @@ Keep them if you use them, or delete them as well.
 - New Clusters run a `data-layout-check` init container (non-root, no
   capabilities). It stops the pod if the volume holds data where the pod does
   not look for it, for example 16 or 17 data on a new PostgreSQL 18 Cluster.
-  Existing PostgreSQL 18 Clusters do not get it.
+  Existing PostgreSQL 18 Clusters do not get it, unless their StatefulSet is
+  recreated (for example after `kubectl delete sts --cascade=orphan`): their
+  pods then restart once to add it.
 - **A change of the PostgreSQL major version that moves the data directory**
   (16 or 17 to 18 or later, and back) **is refused** on an existing Cluster,
   which keeps running unchanged until the spec is set back; pgop does nothing
