@@ -323,15 +323,27 @@ PostgreSQL pods run with:
   (`/var/run/postgresql`) and `/tmp` are `emptyDir` volumes, and the data
   directory is on the data volume.
 
-The only container that runs as root is `volume-permissions`, an init
-container with all capabilities dropped except `CHOWN`, `FOWNER` and
-`DAC_OVERRIDE`. It runs on PostgreSQL 16 and 17, where the data volume is
-mounted directly at `PGDATA` and some provisioners (e.g. Kind's local-path)
-hand out a root-owned directory. It also runs while a [UID/GID change](#changing-the-uid-and-gid)
-rolls out. A namespace that enforces the `restricted`
-[Pod Security Standard](https://kubernetes.io/docs/concepts/security/pod-security-standards/)
-rejects it, so those Clusters need `baseline`. New PostgreSQL 18 Clusters
-never have it.
+New Clusters have no container that runs as root, so they run in a namespace
+that enforces the `restricted`
+[Pod Security Standard](https://kubernetes.io/docs/concepts/security/pod-security-standards/).
+The data directory is a directory inside the volume (`/var/lib/postgresql/18/docker`
+on PostgreSQL 18 and later, `/var/lib/postgresql/data/pgdata` on 16 and 17),
+which PostgreSQL creates as its own user. The volume itself must be writable
+for the pod's group (`fsGroup`, which most storage applies) or for everyone.
+
+Two cases still need the `volume-permissions` init container. It runs as root
+with all capabilities dropped except `CHOWN`, `FOWNER` and `DAC_OVERRIDE`, so
+`restricted` refuses the pods and the namespace needs `baseline`:
+
+- PostgreSQL 16 and 17 Clusters created before pgop v1.6.0, whose data
+  directory is the volume's root. They keep that layout; moving the data to
+  a new Cluster (for example while upgrading to PostgreSQL 18) ends it.
+- A [UID/GID change](#changing-the-uid-and-gid) while it rolls out.
+
+The `PodSecurityRestricted` condition says which applies: `True` (reason
+`NoRootContainer`), or `False` with reason `DataAtVolumeRoot` or
+`OwnershipChange` and a Warning event. `status.dataLayout` is `Subdirectory`
+for a PostgreSQL 16 or 17 Cluster with the data directory inside the volume.
 
 ### Choosing the UID and GID
 

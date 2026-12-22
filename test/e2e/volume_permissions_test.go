@@ -53,18 +53,10 @@ func RegisterVolumePermissionsTests() {
 
 		versions := map[string]string{"volperm-16": "postgres:16", "volperm-17": "postgres:17"}
 
-		// The PG<=17 root init container adds CHOWN/FOWNER/DAC_OVERRIDE, which
-		// the namespace's "restricted" Pod Security level rejects. Relax to
-		// "baseline" (which permits those capabilities) for these specs only.
-		BeforeAll(func() {
-			_, err := kubectl("label", "ns", namespace, "--overwrite",
-				"pod-security.kubernetes.io/enforce=baseline")
-			Expect(err).NotTo(HaveOccurred())
-		})
-
+		// The namespace enforces the "restricted" Pod Security Standard, so
+		// every pod here runs without a root container, except during a
+		// UID/GID change (see below).
 		AfterAll(func() {
-			_, _ = kubectl("label", "ns", namespace, "--overwrite",
-				"pod-security.kubernetes.io/enforce=restricted")
 			for name := range versions {
 				_, _ = kubectl("delete", "cluster", name, "--ignore-not-found", "--wait=false")
 			}
@@ -113,6 +105,13 @@ spec:
 		It("changes the UID/GID of an existing Cluster and keeps its data", func() {
 			const name = "podsec-uid"
 			DeferCleanup(func() { _, _ = kubectl("delete", "cluster", name, "--ignore-not-found", "--wait=false") })
+			// Changing the ownership of the volume needs the root init
+			// container, which "baseline" permits and "restricted" does not.
+			_, err := kubectl("label", "ns", namespace, "--overwrite", "pod-security.kubernetes.io/enforce=baseline")
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				_, _ = kubectl("label", "ns", namespace, "--overwrite", "pod-security.kubernetes.io/enforce=restricted")
+			})
 			Expect(apply(fmt.Sprintf(`
 apiVersion: pgop.ruck.io/v1alpha1
 kind: Cluster
@@ -124,7 +123,7 @@ spec:
     retainPolicy: Delete
 `, name))).To(Succeed())
 			waitReady(name)
-			_, err := psql(name, "CREATE TABLE uid_check(v text); INSERT INTO uid_check VALUES ('kept')")
+			_, err = psql(name, "CREATE TABLE uid_check(v text); INSERT INTO uid_check VALUES ('kept')")
 			Expect(err).NotTo(HaveOccurred())
 
 			_, err = kubectl("patch", "cluster", name, "--type=merge",
@@ -159,7 +158,7 @@ spec:
 		})
 
 		for name, image := range versions {
-			It("starts a "+image+" Cluster on a volume not owned by uid 999", func() {
+			It("starts a new "+image+" Cluster under the restricted Pod Security Standard", func() {
 				Expect(apply(fmt.Sprintf(`
 apiVersion: pgop.ruck.io/v1alpha1
 kind: Cluster
@@ -183,9 +182,17 @@ spec:
 				Expect(out).To(Equal("1"))
 
 				out, err = kubectl("exec", name+"-0", "-c", "postgresql", "--",
-					"stat", "-c", "%u", "/var/lib/postgresql/data")
+					"stat", "-c", "%u %a", "/var/lib/postgresql/data/pgdata")
 				Expect(err).NotTo(HaveOccurred())
-				Expect(out).To(Equal("999"))
+				Expect(out).To(Equal("999 700"))
+
+				out, err = kubectl("get", "statefulset", name, "-o", "jsonpath={.spec.template.spec.initContainers[*].name}")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(out).To(BeEmpty())
+				out, err = kubectl("get", "cluster", name, "-o",
+					`jsonpath={.status.dataLayout} {.status.conditions[?(@.type=="PodSecurityRestricted")].status}`)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(out).To(Equal("Subdirectory True"))
 
 				out, err = kubectl("get", "statefulset", name, "-o",
 					"jsonpath={.spec.template.spec.containers[0].securityContext.capabilities.add}")

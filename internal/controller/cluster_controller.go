@@ -182,7 +182,9 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	// Whether the pod template carries the replication settings (see
 	// replicationEnabled) depends on the existing StatefulSet.
-	existingSts, err := r.getStatefulSet(ctx, cluster)
+	// Where PGDATA is on the volume (PG <= 17) depends on it too, and is
+	// resolved before anything uses it.
+	existingSts, err := r.statefulSetAndLayout(ctx, cluster)
 	if err != nil {
 		return r.updateStatus(ctx, cluster, false, err)
 	}
@@ -1034,6 +1036,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		if backup == nil && len(sts.Spec.Template.Spec.Containers) > 0 {
 			r.keepPgopImage(cluster, backupState, sts.Spec.Template.Spec.Containers[0].Image, containers, initContainers)
 		}
+		r.setPodSecurityCondition(cluster, initContainers, migrating)
 		replicas := statefulSetReplicas(cluster, sts)
 		if pausedForRestore(cluster) {
 			replicas = 0
@@ -1052,6 +1055,9 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		return nil
 	}
 	if !apierrors.IsNotFound(err) {
+		return err
+	}
+	if err := checkMajorMatchesImage(cluster); err != nil {
 		return err
 	}
 	replicas := desiredReplicas(cluster)
@@ -1077,6 +1083,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	if layout.NeedsVolumeFix() || migrateVolume {
 		initContainers = withVolumePermissions(initContainers, migrateVolume)
 	}
+	r.setPodSecurityCondition(cluster, initContainers, migrateVolume)
 	containers := append([]corev1.Container{container}, sidecars...)
 
 	size, err := storageSize(cluster)
@@ -1115,7 +1122,8 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
 				{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: dataVolumeName,
+						Name:        dataVolumeName,
+						Annotations: dataVolumeAnnotations(cluster),
 					},
 					Spec: corev1.PersistentVolumeClaimSpec{
 						AccessModes: []corev1.PersistentVolumeAccessMode{

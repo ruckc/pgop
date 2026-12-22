@@ -396,4 +396,20 @@ const (
 	// it differs from spec.podSecurity the pods get the volume-permissions
 	// init container, which changes the ownership.
 	AnnotationDataOwner = "pgop.ruck.io/data-owner"
+
+	// AnnotationDataLayout on a data PVC records that the data directory is
+	// a subdirectory of the volume (status.dataLayout Subdirectory), so a
+	// Cluster recreated on a retained volume finds it.
+	AnnotationDataLayout = "pgop.ruck.io/data-layout"
+
+	// ConditionTypePodSecurityRestricted reports whether the pods meet the
+	// "restricted" Pod Security Standard: False while they need the root
+	// volume-permissions init container.
+	ConditionTypePodSecurityRestricted = "PodSecurityRestricted"
+	// ReasonNoRootContainer: no container runs as root.
+	ReasonNoRootContainer = "NoRootContainer"
+	// ReasonDataAtVolumeRoot: PG <= 17 data at the root of the volume.
+	ReasonDataAtVolumeRoot = "DataAtVolumeRoot"
+	// ReasonOwnershipChange: the ownership of the data volume is changed.
+	ReasonOwnershipChange = "OwnershipChange"
 )

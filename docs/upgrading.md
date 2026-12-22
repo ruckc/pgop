@@ -125,7 +125,29 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
-## Unreleased: growing the storage
+## Unreleased: PostgreSQL 16 and 17 without root
+
+- New PostgreSQL 16 and 17 Clusters keep their data in `/var/lib/postgresql/data/pgdata`
+  instead of at the volume's root, and run without the root `volume-permissions`
+  init container, so they work under the `restricted` Pod Security Standard.
+  `status.dataLayout` is `Subdirectory` for them, and their PVCs carry the
+  annotation `pgop.ruck.io/data-layout: Subdirectory`. The volume's root must be
+  writable for the pod's group (`fsGroup`) or for everyone, as PostgreSQL 18
+  already needs. Storage that hands out a root-owned directory and ignores
+  `fsGroup` cannot start a new 16 or 17 Cluster any more.
+- **Existing Clusters do not change and do not restart.** Their StatefulSet
+  decides the layout. A Cluster recreated on a retained volume keeps the layout
+  recorded on the volume (none: the volume's root, with the root container).
+- A new `PodSecurityRestricted` condition on every Cluster says whether its pods
+  need a root container and why.
+- A new Cluster whose `spec.postgresMajorVersion` contradicts the major version in
+  the image tag (for example 17 with the default `postgres:18`) is refused with
+  a clear error. Before, it ran the image's version in the other version's
+  layout. Existing Clusters are not checked.
+
+See [Pod security](user-guide/clusters.md#pod-security).
+
+## v1.5.0: growing the storage
 
 - `spec.storage.size` now applies to existing Clusters. **If you raised it
   earlier, when that had no effect, the volumes are expanded after the
