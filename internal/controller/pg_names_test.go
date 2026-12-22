@@ -349,7 +349,7 @@ var _ = Describe("PostgreSQL name overrides", func() {
 
 			br := &BackupReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
 			Expect(br.reconcileLogicalCronJob(ctx, backup, cluster, db, cluster.Name+"-credentials",
-				"0 2 * * *", postgresv1alpha1.BackupRunTypeData)).To(Succeed())
+				backupSchedule{cron: defaultLogicalSchedule}, postgresv1alpha1.BackupRunTypeData, time.Now())).To(Succeed())
 
 			cj := &batchv1.CronJob{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: backup.Name + "-data", Namespace: ns}, cj)).To(Succeed())

@@ -28,8 +28,12 @@ spec:
   clusterRef:
     name: shop-db
   physical:
-    fullSchedule: "0 2 * * 0"          # Sundays 02:00
-    incrementalSchedule: "0 2 * * 1-6"
+    fullScheduleRule: |                # Sundays 02:00 UTC
+      DTSTART:20260104T020000Z
+      RRULE:FREQ=WEEKLY;BYDAY=SU
+    incrementalScheduleRule: |         # the other days
+      DTSTART:20260105T020000Z
+      RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA
     # archivePushQueueMax: 5Gi         # default: a quarter of the Cluster's storage size
   retention:
     disabled: false

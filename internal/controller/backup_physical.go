@@ -64,55 +64,70 @@ printf '` + terminationLabelPrefix + `%s\n' "$label" > /dev/termination-log
 // reconcilePhysicalBackup creates the full and incremental pgBackRest
 // CronJobs, and records the Jobs they run as BackupRuns. The Cluster side
 // (WAL archiving, TLS server, stanza) is set up by the Cluster controller.
-func (r *BackupReconciler) reconcilePhysicalBackup(ctx context.Context, backup *postgresv1alpha1.Backup) error {
+// It returns when the CronJobs held until their schedule rule's first run
+// are released (the earliest; zero when none is held).
+func (r *BackupReconciler) reconcilePhysicalBackup(ctx context.Context, backup *postgresv1alpha1.Backup) (time.Time, error) {
 	if err := validatePhysicalBackup(backup); err != nil {
-		return fmt.Errorf("%w: %w", errBackupInvalid, err)
+		return time.Time{}, fmt.Errorf("%w: %w", errBackupInvalid, err)
+	}
+	cfg := backup.Spec.Physical
+	if cfg == nil {
+		cfg = &postgresv1alpha1.PhysicalBackupConfig{}
+	}
+	full, err := resolveSchedule(cfg.FullScheduleRule, cfg.FullSchedule, defaultFullSchedule)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: physical.fullScheduleRule: %w", errBackupInvalid, err)
+	}
+	incremental, err := resolveSchedule(cfg.IncrementalScheduleRule, cfg.IncrementalSchedule, defaultIncrementalSchedule)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: physical.incrementalScheduleRule: %w", errBackupInvalid, err)
 	}
 	cluster := &postgresv1alpha1.Cluster{}
 	if err := r.Get(ctx, types.NamespacedName{Name: backup.Spec.ClusterRef.Name, Namespace: backup.Namespace}, cluster); err != nil {
-		return fmt.Errorf("failed to get cluster %s: %w", backup.Spec.ClusterRef.Name, err)
+		return time.Time{}, fmt.Errorf("failed to get cluster %s: %w", backup.Spec.ClusterRef.Name, err)
 	}
 	// Nothing is scheduled (and the Cluster controller leaves the pod alone)
 	// while the Cluster cannot archive for this Backup.
 	if err := validatePhysicalBackupFor(backup, cluster); err != nil {
-		return fmt.Errorf("%w: %w", errBackupInvalid, err)
+		return time.Time{}, fmt.Errorf("%w: %w", errBackupInvalid, err)
 	}
 	if owner, err := physicalBackupFor(ctx, r.Client, cluster); err != nil {
-		return err
+		return time.Time{}, err
 	} else if owner != nil && owner.Name != backup.Name {
-		return fmt.Errorf("%w: cluster %s already archives its WAL for physical Backup %s; only one physical Backup per Cluster is supported",
+		return time.Time{}, fmt.Errorf("%w: cluster %s already archives its WAL for physical Backup %s; only one physical Backup per Cluster is supported",
 			errBackupInvalid, cluster.Name, owner.Name)
 	}
 	mirrorArchivingCondition(backup, cluster)
 	layout, err := clusterLayout(ctx, r.Client, cluster)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 
-	cfg := backup.Spec.Physical
-	if cfg == nil {
-		cfg = &postgresv1alpha1.PhysicalBackupConfig{}
-	}
 	schedules := []struct {
 		runType  postgresv1alpha1.BackupRunType
-		schedule string
+		schedule backupSchedule
 	}{
-		{postgresv1alpha1.BackupRunTypeFull, defaultString(cfg.FullSchedule, "0 2 * * 0")},
-		{postgresv1alpha1.BackupRunTypeIncremental, defaultString(cfg.IncrementalSchedule, "0 2 * * 1-6")},
+		{postgresv1alpha1.BackupRunTypeFull, full},
+		{postgresv1alpha1.BackupRunTypeIncremental, incremental},
 	}
+	now := time.Now()
+	var held time.Time
 	for _, s := range schedules {
 		cj := r.physicalCronJob(backup, cluster, layout, s.runType, s.schedule)
 		if err := controllerutil.SetControllerReference(backup, cj, r.Scheme); err != nil {
-			return err
+			return time.Time{}, err
 		}
-		if err := r.applyCronJob(ctx, cj); err != nil {
-			return err
+		if err := r.applyCronJob(ctx, cj, s.schedule.holdUntil(now)); err != nil {
+			return time.Time{}, err
+		}
+		if until := s.schedule.holdUntil(now); !until.IsZero() && (held.IsZero() || until.Before(held)) {
+			held = until
 		}
 	}
 	if err := r.deleteLegacyPgbackrestConfigMap(ctx, backup); err != nil {
-		return err
+		return time.Time{}, err
 	}
-	return r.recordPhysicalRuns(ctx, backup)
+	return held, r.recordPhysicalRuns(ctx, backup)
 }
 
 // errBackupInvalid marks a Backup spec that cannot work as it is; it is
@@ -157,7 +172,7 @@ func physicalJobLabels(backup *postgresv1alpha1.Backup, runType postgresv1alpha1
 // run pgBackRest as the repository host, connecting to the primary's
 // pgBackRest TLS server with the client certificate.
 func (r *BackupReconciler) physicalCronJob(backup *postgresv1alpha1.Backup, cluster *postgresv1alpha1.Cluster,
-	layout postgresLayout, runType postgresv1alpha1.BackupRunType, schedule string) *batchv1.CronJob {
+	layout postgresLayout, runType postgresv1alpha1.BackupRunType, schedule backupSchedule) *batchv1.CronJob {
 	backupType := "full"
 	if runType == postgresv1alpha1.BackupRunTypeIncremental {
 		backupType = "incr"
@@ -175,7 +190,8 @@ func (r *BackupReconciler) physicalCronJob(backup *postgresv1alpha1.Backup, clus
 			Labels:    labels,
 		},
 		Spec: batchv1.CronJobSpec{
-			Schedule:                   schedule,
+			Schedule:                   schedule.cron,
+			TimeZone:                   schedule.timeZone,
 			ConcurrencyPolicy:          batchv1.ForbidConcurrent,
 			SuccessfulJobsHistoryLimit: new(int32(3)),
 			FailedJobsHistoryLimit:     new(int32(3)),

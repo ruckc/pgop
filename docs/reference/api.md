@@ -650,14 +650,22 @@ spec:
   databaseRef:
     name: string
 
-  # logical: cron schedule of the CronJobs <backup>-schema and <backup>-data
-  # (one schedule for both; default "0 2 * * *")
+  # logical: RFC 5545 schedule of the CronJobs <backup>-schema and
+  # <backup>-data (one schedule for both; default daily at 02:00):
+  # "DTSTART;TZID=Area/City:YYYYMMDDTHHMMSS\nRRULE:...". Only rules a CronJob
+  # runs exactly are accepted (see Backups → Schedules). Max 1024 characters.
+  scheduleRule: string
+  # logical, deprecated: cron schedule; ignored when scheduleRule is set
   schedule: string
 
   # physical: schedules and images
   physical:
-    fullSchedule: string         # CronJob <backup>-full (default "0 2 * * 0")
-    incrementalSchedule: string  # CronJob <backup>-incremental (default "0 2 * * 1-6")
+    fullScheduleRule: string     # RFC 5545 schedule of CronJob <backup>-full
+                                 # (default: Sundays at 02:00)
+    incrementalScheduleRule: string  # RFC 5545 schedule of CronJob <backup>-incremental
+                                 # (default: Monday to Saturday at 02:00)
+    fullSchedule: string         # deprecated cron schedule; ignored when fullScheduleRule is set
+    incrementalSchedule: string  # deprecated cron schedule; ignored when incrementalScheduleRule is set
     image: string                # pgBackRest Job image (default ghcr.io/ruckc/pgop-pgbackrest:<version>);
                                  # must run the same pgBackRest version as the Cluster's image
     postgresImageIncludesPgbackrest: boolean  # the Cluster's spec.image already has pgBackRest

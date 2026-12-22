@@ -197,7 +197,9 @@ spec:
   type: logical
   databaseRef:
     name: myapp
-  schedule: "0 2 * * *"      # cron — daily at 02:00
+  scheduleRule: |            # RFC 5545 — daily at 02:00 London time
+    DTSTART;TZID=Europe/London:20260101T020000
+    RRULE:FREQ=DAILY
   # retention, encryption and backupRunTTL only apply to physical backups
   destination:
     type: s3

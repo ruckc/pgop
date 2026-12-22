@@ -9,7 +9,9 @@ spec:
   type: logical
   databaseRef:
     name: shop                         # the Database resource
-  schedule: "30 1 * * *"               # schema and data dumps share it
+  scheduleRule: |                     # schema and data dumps share it
+    DTSTART:20260101T013000Z
+    RRULE:FREQ=DAILY
   # retention, encryption and backupRunTTL only apply to physical backups:
   # pgop never expires dumps (use bucket lifecycle rules) and logical Jobs
   # record no BackupRuns. Find dumps with:

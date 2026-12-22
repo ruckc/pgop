@@ -43,12 +43,33 @@ const (
 
 // PhysicalBackupConfig configures schedules for physical (pgBackRest) backups
 type PhysicalBackupConfig struct {
-	// fullSchedule is the cron schedule for full backups
-	// +kubebuilder:default="0 2 * * 0"
+	// fullScheduleRule is when full backups run, as an RFC 5545 recurrence:
+	// a DTSTART line with a time zone and an RRULE line, for example
+	// "DTSTART;TZID=Europe/London:20260104T020000\nRRULE:FREQ=WEEKLY;BYDAY=SU".
+	// Only rules a CronJob runs exactly are accepted (see the backups guide).
+	// It takes precedence over fullSchedule. With neither, full backups run
+	// on Sundays at 02:00.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	FullScheduleRule string `json:"fullScheduleRule,omitempty"`
+
+	// incrementalScheduleRule is when incremental backups run, as an RFC 5545
+	// recurrence (see fullScheduleRule). It takes precedence over
+	// incrementalSchedule. With neither, incremental backups run Monday to
+	// Saturday at 02:00.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	IncrementalScheduleRule string `json:"incrementalScheduleRule,omitempty"`
+
+	// fullSchedule is the cron schedule for full backups.
+	// Deprecated: use fullScheduleRule. Ignored when fullScheduleRule is set.
+	// +optional
 	FullSchedule string `json:"fullSchedule,omitempty"`
 
-	// incrementalSchedule is the cron schedule for incremental backups
-	// +kubebuilder:default="0 2 * * 1-6"
+	// incrementalSchedule is the cron schedule for incremental backups.
+	// Deprecated: use incrementalScheduleRule. Ignored when
+	// incrementalScheduleRule is set.
+	// +optional
 	IncrementalSchedule string `json:"incrementalSchedule,omitempty"`
 
 	// image is the pgBackRest container image the backup and restore Jobs
@@ -220,7 +241,20 @@ type BackupSpec struct {
 	// +optional
 	Physical *PhysicalBackupConfig `json:"physical,omitempty"`
 
-	// schedule is the cron schedule for logical backups (schema + data share one schedule)
+	// scheduleRule is when logical backups run (schema and data dumps share
+	// it), as an RFC 5545 recurrence: a DTSTART line with a time zone and an
+	// RRULE line, for example
+	// "DTSTART;TZID=Europe/London:20260101T020000\nRRULE:FREQ=DAILY".
+	// Only rules a CronJob runs exactly are accepted (see the backups guide).
+	// It takes precedence over schedule. With neither, dumps run daily at
+	// 02:00.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	ScheduleRule string `json:"scheduleRule,omitempty"`
+
+	// schedule is the cron schedule for logical backups (schema + data share
+	// one schedule).
+	// Deprecated: use scheduleRule. Ignored when scheduleRule is set.
 	// +optional
 	Schedule string `json:"schedule,omitempty"`
 
