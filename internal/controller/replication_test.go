@@ -563,7 +563,7 @@ var _ = Describe("Cluster replication", func() {
 		reconcileOnce(r)
 
 		sts := getSTS()
-		Expect(sts.Spec.Template.Spec.InitContainers).To(BeEmpty())
+		Expect(withoutLayoutCheck(sts.Spec.Template.Spec.InitContainers)).To(BeEmpty())
 		Expect(withoutWritable(sts.Spec.Template.Spec.Volumes)).To(BeEmpty())
 		c := sts.Spec.Template.Spec.Containers[0]
 		Expect(c.Args).To(BeNil())
@@ -603,8 +603,8 @@ var _ = Describe("Cluster replication", func() {
 
 		sts := getSTS()
 		Expect(*sts.Spec.Replicas).To(Equal(int32(3)))
-		Expect(sts.Spec.Template.Spec.InitContainers).To(HaveLen(1))
-		init := sts.Spec.Template.Spec.InitContainers[0]
+		Expect(withoutLayoutCheck(sts.Spec.Template.Spec.InitContainers)).To(HaveLen(1))
+		init := withoutLayoutCheck(sts.Spec.Template.Spec.InitContainers)[0]
 		Expect(init.Name).To(Equal(bootstrapContainerName))
 		Expect(init.Image).To(Equal(DefaultPostgresImage))
 		Expect(init.Command).To(Equal([]string{shBin, "-c", bootstrapScript}))
@@ -1066,7 +1066,7 @@ var _ = Describe("Cluster replication", func() {
 				return got
 			}
 			Expect(cm().Data).NotTo(HaveKey(initializedMarkerKey))
-			init := getSTS().Spec.Template.Spec.InitContainers[0]
+			init := withoutLayoutCheck(getSTS().Spec.Template.Spec.InitContainers)[0]
 			Expect(init.VolumeMounts).To(ContainElement(HaveField("Name", hbaVolumeName)))
 			Expect(bootstrapScript).To(ContainSubstring(`[ -e "$PGOP_INITIALIZED_MARKER" ]`))
 
@@ -1312,7 +1312,7 @@ var _ = Describe("Cluster replication", func() {
 				Expect(secret().Annotations).NotTo(HaveKey(AnnotationPasswordSyncRestart))
 
 				By("the pod template stays without the replication settings")
-				Expect(getSTS().Spec.Template.Spec.InitContainers).To(BeEmpty())
+				Expect(withoutLayoutCheck(getSTS().Spec.Template.Spec.InitContainers)).To(BeEmpty())
 			})
 
 			It("does not log in to a primary that is not ready or is being deleted", func() {

@@ -125,7 +125,49 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
-## Unreleased: growing the storage
+## Unreleased: PostgreSQL 16 and 17 without root
+
+- New PostgreSQL 16 and 17 Clusters keep their data in `/var/lib/postgresql/data/pgdata`
+  instead of at the volume's root, and run without the root `volume-permissions`
+  init container, so they work under the `restricted` Pod Security Standard.
+  `status.dataLayout` is `Subdirectory` for them, and their PVCs carry the
+  annotation `pgop.ruck.io/data-layout: Subdirectory`. The volume's root must be
+  writable for the pod's group (`fsGroup`) or for everyone, as PostgreSQL 18
+  already needs. Storage that hands out a root-owned directory and ignores
+  `fsGroup` cannot start a new 16 or 17 Cluster any more.
+  New 16 and 17 Clusters on such storage need the annotation
+  `pgop.ruck.io/data-layout: VolumeRoot`, which keeps the old layout.
+- **Existing Clusters do not change and do not restart.** Their StatefulSet
+  decides the layout. A Cluster recreated on a retained volume keeps the layout
+  recorded on its PVC (none: the volume's root, with the root container).
+- New Clusters run a `data-layout-check` init container (non-root, no
+  capabilities). It stops the pod if the volume holds data where the pod does
+  not look for it, for example 16 or 17 data on a new PostgreSQL 18 Cluster.
+  Existing PostgreSQL 18 Clusters do not get it, unless their StatefulSet is
+  recreated (for example after `kubectl delete sts --cascade=orphan`): their
+  pods then restart once to add it.
+- **A change of the PostgreSQL major version that moves the data directory**
+  (16 or 17 to 18 or later, and back) **is refused** on an existing Cluster,
+  which keeps running unchanged until the spec is set back; pgop does nothing
+  else for it meanwhile. Before, the pods were moved to the
+  new version's data directory and either refused to start or started an empty
+  database. A new PostgreSQL 18 Cluster on a retained volume that holds 16 or
+  17 data in the subdirectory is refused too.
+- **Downgrading below this release is not supported** once a PostgreSQL 16 or
+  17 Cluster has been created with it: an older operator moves its data
+  directory back to the volume's root, and the pods stop starting (the data
+  stays on the volume).
+- A new `PodSecurityRestricted` condition on every Cluster says whether its pods
+  need a root container and why.
+- A new Cluster whose `spec.postgresMajorVersion` contradicts the major version in
+  the image tag (for example 17 with the default `postgres:18`) is refused with
+  a clear error. Before, it ran the image's version in the other version's
+  layout. Only images named `postgres` or `pgop-postgres` are compared: others
+  tag their own version. Clusters with data on their volume are not checked.
+
+See [Pod security](user-guide/clusters.md#pod-security).
+
+## v1.5.0: growing the storage
 
 - `spec.storage.size` now applies to existing Clusters. **If you raised it
   earlier, when that had no effect, the volumes are expanded after the

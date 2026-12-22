@@ -46,15 +46,36 @@ type postgresLayout struct {
 }
 
 // NeedsVolumeFix reports whether the data PVC is mounted directly at PGDATA
-// (PG <= 17), in which case initdb needs the volume root itself to be owned by
-// uid 999 and a volume-permissions init container is required.
+// (PG <= 17 Clusters created before the subdirectory layout), in which case
+// initdb needs the volume root itself to be owned by the postgres UID and the
+// root volume-permissions init container is required.
 func (l postgresLayout) NeedsVolumeFix() bool {
 	return l.MountPath == l.PGDATA
 }
 
+// subdirectoryPGDATA is PGDATA of PG <= 17 Clusters with the subdirectory
+// layout: a directory in the volume, which the image's entrypoint creates as
+// the postgres user (the volume's root only has to be writable through
+// fsGroup, as for PG >= 18), so no root container is needed.
+const subdirectoryPGDATA = legacyPGDATA + "/pgdata"
+
+// legacyPGDATA is the mount path of PG <= 17, and PGDATA unless the data
+// directory is in a subdirectory.
+const legacyPGDATA = "/var/lib/postgresql/data"
+
 // layoutForMajor returns the mount path and PGDATA for the given PostgreSQL
-// major version, following the official image conventions described above.
+// major version, following the official image conventions described above,
+// with the volume's root as PGDATA on PG <= 17.
 func layoutForMajor(major int) postgresLayout {
+	return layoutFor(major, false)
+}
+
+// layoutFor is layoutForMajor, with PGDATA in a subdirectory of the volume on
+// PG <= 17 when subdirectory is set.
+func layoutFor(major int, subdirectory bool) postgresLayout {
+	if major <= 17 && subdirectory {
+		return postgresLayout{MountPath: legacyPGDATA, PGDATA: subdirectoryPGDATA}
+	}
 	if major >= 18 {
 		return postgresLayout{
 			MountPath: "/var/lib/postgresql",
@@ -62,8 +83,8 @@ func layoutForMajor(major int) postgresLayout {
 		}
 	}
 	return postgresLayout{
-		MountPath: "/var/lib/postgresql/data",
-		PGDATA:    "/var/lib/postgresql/data",
+		MountPath: legacyPGDATA,
+		PGDATA:    legacyPGDATA,
 	}
 }
 
@@ -115,7 +136,7 @@ func resolvePostgresLayout(cluster *postgresv1alpha1.Cluster) (postgresLayout, e
 	if err != nil {
 		return postgresLayout{}, err
 	}
-	return layoutForMajor(major), nil
+	return layoutFor(major, cluster.Status.DataLayout == postgresv1alpha1.DataLayoutSubdirectory), nil
 }
 
 // resolvePostgresMajor returns the Cluster's PostgreSQL major version:

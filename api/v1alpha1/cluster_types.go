@@ -639,6 +639,14 @@ type ClusterStatus struct {
 	// +optional
 	PgopImageSwappedFrom string `json:"pgopImageSwappedFrom,omitempty"`
 
+	// dataLayout is where the data directory of a PostgreSQL 17 or older
+	// Cluster sits on its volume, as decided when its StatefulSet was
+	// created: Subdirectory (PGDATA is the pgdata directory in the volume)
+	// or empty (PGDATA is the volume's root, which needs a root init
+	// container to own it; Clusters created by pgop before v1.6.0).
+	// +optional
+	DataLayout string `json:"dataLayout,omitempty"`
+
 	// ready indicates if the cluster is ready to accept connections
 	Ready bool `json:"ready,omitempty"`
 
@@ -727,3 +735,7 @@ type ClusterList struct {
 	metav1.ListMeta `json:"metadata,omitzero"`
 	Items           []Cluster `json:"items"`
 }
+
+// DataLayoutSubdirectory is the status.dataLayout of a PostgreSQL 17 or older
+// Cluster whose data directory is a subdirectory of its volume.
+const DataLayoutSubdirectory = "Subdirectory"

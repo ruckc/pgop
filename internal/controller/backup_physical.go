@@ -84,7 +84,7 @@ func (r *BackupReconciler) reconcilePhysicalBackup(ctx context.Context, backup *
 			errBackupInvalid, cluster.Name, owner.Name)
 	}
 	mirrorArchivingCondition(backup, cluster)
-	layout, err := resolvePostgresLayout(cluster)
+	layout, err := clusterLayout(ctx, r.Client, cluster)
 	if err != nil {
 		return err
 	}
