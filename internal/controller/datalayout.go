@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -71,7 +72,14 @@ func (r *ClusterReconciler) resolveDataLayout(ctx context.Context, cluster *post
 		err := reader.Get(ctx, types.NamespacedName{Name: dataPVCName(cluster), Namespace: cluster.Namespace}, pvc)
 		switch {
 		case apierrors.IsNotFound(err):
-			subdirectory = cluster.Annotations[AnnotationDataLayout] != dataLayoutVolumeRoot
+			switch v := cluster.Annotations[AnnotationDataLayout]; v {
+			case "", postgresv1alpha1.DataLayoutSubdirectory:
+				subdirectory = true
+			case dataLayoutVolumeRoot:
+			default:
+				return fmt.Errorf("annotation %s is %q; it must be %s or %s", AnnotationDataLayout, v,
+					dataLayoutVolumeRoot, postgresv1alpha1.DataLayoutSubdirectory)
+			}
 		case err != nil:
 			return err
 		default:
@@ -95,20 +103,32 @@ var errLayoutPending = errors.New("the Cluster's data directory is not known unt
 // Cluster controller has written status.dataLayout yet.
 func clusterLayout(ctx context.Context, c client.Reader, cluster *postgresv1alpha1.Cluster) (postgresLayout, error) {
 	layout, err := resolvePostgresLayout(cluster)
-	if err != nil || layout.MountPath != legacyPGDATA {
+	if err != nil {
 		return layout, err
 	}
 	sts := &appsv1.StatefulSet{}
 	if err := c.Get(ctx, types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}, sts); err != nil {
-		if apierrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) && layout.MountPath == legacyPGDATA {
 			return layout, errLayoutPending
+		}
+		if apierrors.IsNotFound(err) {
+			return layout, nil
 		}
 		return layout, err
 	}
-	if templatePGDATA(sts) == subdirectoryPGDATA {
-		return postgresLayout{MountPath: legacyPGDATA, PGDATA: subdirectoryPGDATA}, nil
+	// The pods' data directory, also while a change of the spec that would
+	// move it is refused (checkDataDirectoryKept).
+	for _, ctr := range sts.Spec.Template.Spec.Containers {
+		if ctr.Name != AppNamePostgresql {
+			continue
+		}
+		for _, m := range ctr.VolumeMounts {
+			if m.Name == dataVolumeName && templatePGDATA(sts) != "" {
+				return postgresLayout{MountPath: m.MountPath, PGDATA: templatePGDATA(sts)}, nil
+			}
+		}
 	}
-	return postgresLayout{MountPath: legacyPGDATA, PGDATA: legacyPGDATA}, nil
+	return layout, nil
 }
 
 // statefulSetAndLayout returns the Cluster's StatefulSet (nil when it does
@@ -161,26 +181,46 @@ func checkDataDirectoryKept(sts *appsv1.StatefulSet, layout postgresLayout) erro
 }
 
 // dataLayoutCheckScript fails the pod when the volume holds a data directory
-// in the other layout than the one this pod uses, before anything could
-// initialize an empty database next to it. It runs as the postgres user
-// without capabilities: it only looks.
-const dataLayoutCheckScript = `if [ "$PGDATA" = "$DATA_DIR" ]; then other="$DATA_DIR/pgdata"; else other="$DATA_DIR"; fi
-if [ -e "$other/PG_VERSION" ]; then
-  echo "pgop: the volume holds a PostgreSQL data directory in $other, but this Cluster uses $PGDATA; refusing to start so no empty database is created next to it." >&2
-  echo "pgop: the data layout recorded for this Cluster does not match its volume; see the pgop documentation on data layouts" >&2
+// where this pod does not look for it (OTHER_DIRS), before anything could
+// initialize an empty database next to it, and when it cannot look. It runs
+// as the postgres user without capabilities: it only looks.
+const dataLayoutCheckScript = `if ! [ -r "$DATA_DIR" ] || ! [ -x "$DATA_DIR" ]; then
+  echo "pgop: cannot read the data volume $DATA_DIR as $(id -u):$(id -g); the volume must be readable and writable for the pod's group (fsGroup) or for everyone" >&2
   exit 1
-fi`
+fi
+for other in $OTHER_DIRS; do
+  if [ -e "$other/PG_VERSION" ]; then
+    echo "pgop: the volume holds a PostgreSQL data directory in $other, but this Cluster uses $PGDATA; refusing to start so no empty database is created next to it." >&2
+    echo "pgop: the data layout recorded for this Cluster (or the PostgreSQL major version) does not match its volume; see the pgop documentation on data layouts" >&2
+    exit 1
+  fi
+done`
 
 // dataLayoutCheckContainerName is the init container that runs
 // dataLayoutCheckScript.
 const dataLayoutCheckContainerName = "data-layout-check"
 
-// withDataLayoutCheck prepends the data-layout-check init container on
-// PG <= 17 with the subdirectory layout. Templates of the volume-root layout
-// (and PG >= 18) are left as they were, so existing Clusters do not restart;
-// a subdirectory there fails loudly anyway (initdb: not empty).
+// otherDataDirs are where data written in another layout shows up in a pod
+// of this layout: none for the volume-root layout of PG <= 17 (initdb fails
+// loudly on a volume that is not empty, and the template stays as it was).
+func otherDataDirs(layout postgresLayout) []string {
+	switch {
+	case layout.PGDATA == subdirectoryPGDATA:
+		return []string{layout.MountPath} // the volume-root layout
+	case layout.MountPath != legacyPGDATA:
+		// PG >= 18 mounts the volume's root at MountPath: the PG <= 17
+		// subdirectory layout is pgdata there. The image itself refuses the
+		// volume-root layout.
+		return []string{layout.MountPath + "/pgdata"}
+	}
+	return nil
+}
+
+// withDataLayoutCheck prepends the data-layout-check init container, except
+// on the volume-root layout of PG <= 17 (see otherDataDirs).
 func withDataLayoutCheck(layout postgresLayout, postgres corev1.Container, initContainers []corev1.Container) []corev1.Container {
-	if layout.PGDATA != subdirectoryPGDATA {
+	others := otherDataDirs(layout)
+	if len(others) == 0 {
 		return initContainers
 	}
 	check := corev1.Container{
@@ -190,12 +230,24 @@ func withDataLayoutCheck(layout postgresLayout, postgres corev1.Container, initC
 		Env: []corev1.EnvVar{
 			{Name: "DATA_DIR", Value: layout.MountPath},
 			{Name: envPGData, Value: layout.PGDATA},
+			{Name: "OTHER_DIRS", Value: strings.Join(others, " ")},
 		},
 		VolumeMounts:    []corev1.VolumeMount{{Name: dataVolumeName, MountPath: layout.MountPath, ReadOnly: true}},
 		Resources:       postgres.Resources,
 		SecurityContext: postgres.SecurityContext.DeepCopy(),
 	}
 	return append([]corev1.Container{check}, initContainers...)
+}
+
+// keepDataLayoutCheck drops the data-layout-check init container from the
+// desired init containers of an existing PG >= 18 StatefulSet that was
+// created without it, so existing Clusters do not restart for it.
+func keepDataLayoutCheck(sts *appsv1.StatefulSet, layout postgresLayout, initContainers []corev1.Container) []corev1.Container {
+	if layout.MountPath == legacyPGDATA || slices.ContainsFunc(sts.Spec.Template.Spec.InitContainers,
+		func(c corev1.Container) bool { return c.Name == dataLayoutCheckContainerName }) {
+		return initContainers
+	}
+	return slices.DeleteFunc(initContainers, func(c corev1.Container) bool { return c.Name == dataLayoutCheckContainerName })
 }
 
 // templatePGDATA is the PGDATA of a StatefulSet's postgresql container.

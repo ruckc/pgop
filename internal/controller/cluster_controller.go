@@ -1024,6 +1024,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		if err := checkDataDirectoryKept(sts, layout); err != nil {
 			return err
 		}
+		initContainers = keepDataLayoutCheck(sts, layout, initContainers)
 		// Record the data owner before the template changes (see
 		// recordedDataOwner); while it is not the desired owner, the pods
 		// change the ownership of the whole volume before PostgreSQL starts.
@@ -1192,7 +1193,12 @@ func dataPVCName(cluster *postgresv1alpha1.Cluster) string {
 func (r *ClusterReconciler) detectExistingVolume(ctx context.Context, cluster *postgresv1alpha1.Cluster) (bool, error) {
 	pvcName := dataPVCName(cluster)
 	pvc := &corev1.PersistentVolumeClaim{}
-	err := r.Get(ctx, types.NamespacedName{Name: pvcName, Namespace: cluster.Namespace}, pvc)
+	// Uncached, like the layout decision (resolveDataLayout).
+	var reader client.Reader = r.Client
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	err := reader.Get(ctx, types.NamespacedName{Name: pvcName, Namespace: cluster.Namespace}, pvc)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return false, err
 	}

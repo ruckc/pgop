@@ -149,7 +149,7 @@ spec:
 				out, err := kubectl("get", "statefulset", name, "-o",
 					"jsonpath={.metadata.annotations.pgop\\.ruck\\.io/data-owner} {.spec.template.spec.initContainers[*].name}")
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(out).To(Equal("10999:10999"))
+				g.Expect(out).To(Equal("10999:10999 data-layout-check"))
 			}).Should(Succeed())
 			waitReady(name)
 			out, err = psql(name, "SELECT v FROM uid_check")
@@ -188,7 +188,7 @@ spec:
 
 				out, err = kubectl("get", "statefulset", name, "-o", "jsonpath={.spec.template.spec.initContainers[*].name}")
 				Expect(err).NotTo(HaveOccurred())
-				Expect(out).To(BeEmpty())
+				Expect(out).To(Equal("data-layout-check"), "only the non-root layout check")
 				out, err = kubectl("get", "cluster", name, "-o",
 					`jsonpath={.status.dataLayout} {.status.conditions[?(@.type=="PodSecurityRestricted")].status}`)
 				Expect(err).NotTo(HaveOccurred())

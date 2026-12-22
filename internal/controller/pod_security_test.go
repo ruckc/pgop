@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"slices"
+
 	"context"
 	"fmt"
 	"time"
@@ -89,7 +91,7 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		Expect(*spec.SecurityContext.RunAsUser).To(Equal(int64(999)))
 		Expect(*spec.SecurityContext.RunAsGroup).To(Equal(int64(999)))
 		Expect(*spec.SecurityContext.FSGroup).To(Equal(int64(999)))
-		Expect(spec.InitContainers).To(BeEmpty())
+		Expect(withoutLayoutCheck(spec.InitContainers)).To(BeEmpty())
 	})
 
 	It("defaults podSecurity to 999:999 when set empty", func() {
@@ -108,7 +110,7 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		Expect(*spec.SecurityContext.RunAsUser).To(Equal(int64(70)))
 		Expect(*spec.SecurityContext.RunAsGroup).To(Equal(int64(70)))
 		Expect(*spec.SecurityContext.FSGroup).To(Equal(int64(70)))
-		Expect(spec.InitContainers).To(BeEmpty())
+		Expect(withoutLayoutCheck(spec.InitContainers)).To(BeEmpty())
 		Expect(sts.Annotations).To(HaveKeyWithValue(AnnotationDataOwner, "70:70"))
 	})
 
@@ -130,8 +132,8 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 
 		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
 		Expect(*sts.Spec.Template.Spec.SecurityContext.RunAsUser).To(Equal(int64(10999)))
-		Expect(sts.Spec.Template.Spec.InitContainers).To(HaveLen(1))
-		ic := sts.Spec.Template.Spec.InitContainers[0]
+		Expect(withoutLayoutCheck(sts.Spec.Template.Spec.InitContainers)).To(HaveLen(1))
+		ic := withoutLayoutCheck(sts.Spec.Template.Spec.InitContainers)[0]
 		Expect(ic.Name).To(Equal("volume-permissions"))
 		Expect(*ic.SecurityContext.RunAsUser).To(Equal(int64(0)))
 		Expect(*ic.SecurityContext.ReadOnlyRootFilesystem).To(BeTrue())
@@ -164,7 +166,7 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		Expect(sts.Annotations).To(HaveKeyWithValue(AnnotationDataOwner, "10999:10999"))
 		reconcileOnce()
 		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
-		Expect(sts.Spec.Template.Spec.InitContainers).To(BeEmpty())
+		Expect(withoutLayoutCheck(sts.Spec.Template.Spec.InitContainers)).To(BeEmpty())
 		Expect(*sts.Spec.Template.Spec.SecurityContext.RunAsUser).To(Equal(int64(10999)))
 
 		gen = sts.Generation
@@ -195,8 +197,8 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 			reconcileOnce()
 			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
 			Expect(sts.Annotations).To(HaveKeyWithValue(AnnotationDataOwner, dataOwnerUnknown))
-			Expect(sts.Spec.Template.Spec.InitContainers).To(HaveLen(1))
-			Expect(envOf(sts.Spec.Template.Spec.InitContainers[0])).To(HaveKeyWithValue("CHOWN_ALL", "true"))
+			Expect(withoutLayoutCheck(sts.Spec.Template.Spec.InitContainers)).To(HaveLen(1))
+			Expect(envOf(withoutLayoutCheck(sts.Spec.Template.Spec.InitContainers)[0])).To(HaveKeyWithValue("CHOWN_ALL", "true"))
 		}
 	})
 
@@ -222,9 +224,9 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
 		Expect(*sts.Spec.Template.Spec.SecurityContext.RunAsUser).To(Equal(int64(999)))
 		Expect(sts.Annotations).To(HaveKeyWithValue(AnnotationDataOwner, dataOwnerUnknown))
-		Expect(sts.Spec.Template.Spec.InitContainers).To(HaveLen(1))
-		Expect(envOf(sts.Spec.Template.Spec.InitContainers[0])).To(HaveKeyWithValue("PG_UID", "999"))
-		Expect(envOf(sts.Spec.Template.Spec.InitContainers[0])).To(HaveKeyWithValue("CHOWN_ALL", "true"))
+		Expect(withoutLayoutCheck(sts.Spec.Template.Spec.InitContainers)).To(HaveLen(1))
+		Expect(envOf(withoutLayoutCheck(sts.Spec.Template.Spec.InitContainers)[0])).To(HaveKeyWithValue("PG_UID", "999"))
+		Expect(envOf(withoutLayoutCheck(sts.Spec.Template.Spec.InitContainers)[0])).To(HaveKeyWithValue("CHOWN_ALL", "true"))
 	})
 
 	It("stamps the data owner on an unannotated StatefulSet without restarting it", func() {
@@ -239,7 +241,7 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
 		Expect(sts.Annotations).To(HaveKeyWithValue(AnnotationDataOwner, "999:999"))
-		Expect(sts.Spec.Template.Spec.InitContainers).To(BeEmpty())
+		Expect(withoutLayoutCheck(sts.Spec.Template.Spec.InitContainers)).To(BeEmpty())
 		Expect(sts.Generation).To(Equal(gen))
 	})
 
@@ -292,4 +294,10 @@ func mountsWithoutWritable(mounts []corev1.VolumeMount) []corev1.VolumeMount {
 		}
 	}
 	return out
+}
+
+// withoutLayoutCheck drops the data-layout-check init container, which new
+// Clusters get first (see withDataLayoutCheck), from the init containers.
+func withoutLayoutCheck(ics []corev1.Container) []corev1.Container {
+	return slices.DeleteFunc(slices.Clone(ics), func(c corev1.Container) bool { return c.Name == dataLayoutCheckContainerName })
 }

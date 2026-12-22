@@ -180,12 +180,27 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 		expectOnlyLayoutCheck(sts.Spec.Template.Spec.InitContainers)
 	})
 
-	It("does not add the init container for PG18", func() {
-		_, nn := reconcileCluster(DefaultPostgresImage, false)
+	It("gives a new PG18 Cluster only the non-root layout check", func() {
+		r, nn := reconcileCluster(DefaultPostgresImage, false)
 		sts := &appsv1.StatefulSet{}
 		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
-		Expect(sts.Spec.Template.Spec.InitContainers).To(BeEmpty())
+		Expect(sts.Spec.Template.Spec.InitContainers).To(HaveLen(1))
+		check := sts.Spec.Template.Spec.InitContainers[0]
+		Expect(check.Name).To(Equal(dataLayoutCheckContainerName))
+		Expect(check.Env).To(ContainElement(corev1.EnvVar{Name: "OTHER_DIRS", Value: "/var/lib/postgresql/pgdata"}))
+		Expect(check.SecurityContext.RunAsUser).To(BeNil())
 		Expect(podSecurity(nn).Status).To(Equal(metav1.ConditionTrue))
+
+		By("not adding it to an existing PG18 StatefulSet created without it")
+		sts.Spec.Template.Spec.InitContainers = nil
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		gen := sts.Generation
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		Expect(sts.Generation).To(Equal(gen))
+		Expect(sts.Spec.Template.Spec.InitContainers).To(BeEmpty())
 	})
 
 	It("never changes the layout of an existing StatefulSet", func() {

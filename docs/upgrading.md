@@ -140,11 +140,14 @@ Keep them if you use them, or delete them as well.
 - **Existing Clusters do not change and do not restart.** Their StatefulSet
   decides the layout. A Cluster recreated on a retained volume keeps the layout
   recorded on its PVC (none: the volume's root, with the root container).
-- New 16 and 17 Clusters run a `data-layout-check` init container (non-root,
-  no capabilities). It stops the pod if the volume holds data in the other
-  layout.
-- **A change of the PostgreSQL major version is refused** on an existing
-  Cluster, which keeps running unchanged. Before, the pods were moved to the
+- New Clusters run a `data-layout-check` init container (non-root, no
+  capabilities). It stops the pod if the volume holds data where the pod does
+  not look for it, for example 16 or 17 data on a new PostgreSQL 18 Cluster.
+  Existing PostgreSQL 18 Clusters do not get it.
+- **A change of the PostgreSQL major version that moves the data directory**
+  (16 or 17 to 18 or later, and back) **is refused** on an existing Cluster,
+  which keeps running unchanged until the spec is set back; pgop does nothing
+  else for it meanwhile. Before, the pods were moved to the
   new version's data directory and either refused to start or started an empty
   database. A new PostgreSQL 18 Cluster on a retained volume that holds 16 or
   17 data in the subdirectory is refused too.

@@ -357,14 +357,16 @@ The layout of a Cluster never changes once its StatefulSet exists:
   the layout its PVC records in the annotation `pgop.ruck.io/data-layout`.
   pgop sets it on the PVCs it creates. A copy of the volume (snapshot, clone,
   re-bound PV) loses it unless you carry it over.
-- Pods with the data directory inside the volume first run the
-  `data-layout-check` init container. It runs as the postgres user without
+- Pods of new Clusters, except those with the data directory at the volume's
+  root, first run the `data-layout-check` init container. It runs as the postgres user without
   capabilities, and stops the pod if the volume holds a data directory in the
   other layout. Without it, PostgreSQL would start an empty database next to
   that data.
-- A change of the PostgreSQL major version moves the data directory. pgop
-  refuses it and leaves the StatefulSet and its pods as they are (`Available`
-  turns `False` with the reason). pgop does not upgrade major versions.
+- A change of the PostgreSQL major version that moves the data directory
+  (16 or 17 to 18 or later) is refused. pgop leaves the StatefulSet and its
+  pods as they are, and does nothing else for the Cluster until the spec is set
+  back (`Available` turns `False` with the reason). pgop does not upgrade major
+  versions.
 
 ### Choosing the UID and GID
 

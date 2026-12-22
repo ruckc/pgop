@@ -129,10 +129,8 @@ func (r *RestoreReconciler) resolvePhysicalRestore(ctx context.Context, restore 
 		return nil, fmt.Errorf("%w: %w", errRestoreInvalid, err)
 	}
 	layout, err := clusterLayout(ctx, r.Client, cluster)
-	if errors.Is(err, errLayoutPending) {
-		return nil, fmt.Errorf("%w: %w", errRestoreInvalid, err)
-	}
 	if err != nil {
+		// Retried, also errLayoutPending (the Cluster was just created).
 		return nil, err
 	}
 	return &physicalRestoreTarget{backup: backup, cluster: cluster, layout: layout, label: label}, nil
