@@ -61,6 +61,15 @@ const (
 	// annotationSpecHash records the hash of the operator-generated CronJob
 	// spec (see applyCronJob).
 	annotationSpecHash = "pgop.ruck.io/spec-hash"
+
+	// annotationHeldUntil marks a CronJob the operator suspended because its
+	// schedule rule's DTSTART is still ahead; the value is the rule's first
+	// occurrence, when the operator lifts the suspension (see applyCronJob).
+	annotationHeldUntil = "pgop.ruck.io/held-until"
+
+	defaultLogicalSchedule     = "0 2 * * *"
+	defaultFullSchedule        = "0 2 * * 0"
+	defaultIncrementalSchedule = "0 2 * * 1-6"
 )
 
 // BackupReconciler reconciles Backup objects
@@ -111,13 +120,14 @@ func (r *BackupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	before := backup.Status.DeepCopy()
 	var reconcileErr error
+	var held time.Time
 	switch backup.Spec.Type {
 	case postgresv1alpha1.BackupTypeLogical:
-		if reconcileErr = r.reconcileLogicalBackup(ctx, backup); reconcileErr != nil {
+		if held, reconcileErr = r.reconcileLogicalBackup(ctx, backup); reconcileErr != nil {
 			log.Error(reconcileErr, "Failed to reconcile logical backup")
 		}
 	case postgresv1alpha1.BackupTypePhysical:
-		if reconcileErr = r.reconcilePhysicalBackup(ctx, backup); reconcileErr != nil {
+		if held, reconcileErr = r.reconcilePhysicalBackup(ctx, backup); reconcileErr != nil {
 			log.Error(reconcileErr, "Failed to reconcile physical backup")
 		}
 	}
@@ -128,6 +138,10 @@ func (r *BackupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		ObservedGeneration: backup.Generation,
 		Reason:             "Scheduled",
 		Message:            "Backup CronJobs are scheduled",
+	}
+	if !held.IsZero() {
+		cond.Message = fmt.Sprintf("Backup CronJobs are scheduled; suspended until the schedule rule's first run at %s",
+			held.UTC().Format(time.RFC3339))
 	}
 	invalid := errors.Is(reconcileErr, errBackupInvalid)
 	if reconcileErr != nil {
@@ -148,32 +162,42 @@ func (r *BackupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		// Fixed by a spec change of the Backup or its Cluster, both watched.
 		return ctrl.Result{}, nil
 	}
-	if reconcileErr == nil && backup.Spec.Type == postgresv1alpha1.BackupTypePhysical {
-		// Refresh the mirrored WALArchiving condition.
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	if reconcileErr != nil {
+		return ctrl.Result{}, reconcileErr
 	}
-	return ctrl.Result{}, reconcileErr
+	var requeue time.Duration
+	if !held.IsZero() {
+		// Lift the hold at the first run (see holdCronJob).
+		requeue = max(time.Until(held), time.Second)
+	}
+	if backup.Spec.Type == postgresv1alpha1.BackupTypePhysical && (requeue == 0 || requeue > time.Minute) {
+		// Refresh the mirrored WALArchiving condition.
+		requeue = time.Minute
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
-// reconcileLogicalBackup creates CronJobs for schema and data pg_dump backups.
-func (r *BackupReconciler) reconcileLogicalBackup(ctx context.Context, backup *postgresv1alpha1.Backup) error {
+// reconcileLogicalBackup creates CronJobs for schema and data pg_dump
+// backups. It returns when the CronJobs held until their schedule rule's
+// first run are released (zero when none is held).
+func (r *BackupReconciler) reconcileLogicalBackup(ctx context.Context, backup *postgresv1alpha1.Backup) (time.Time, error) {
 	if backup.Spec.DatabaseRef == nil {
-		return fmt.Errorf("databaseRef is required for logical backups")
+		return time.Time{}, fmt.Errorf("databaseRef is required for logical backups")
 	}
 
-	schedule := backup.Spec.Schedule
-	if schedule == "" {
-		schedule = "0 2 * * *"
+	schedule, err := resolveSchedule(backup.Spec.ScheduleRule, backup.Spec.Schedule, defaultLogicalSchedule)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: scheduleRule: %w", errBackupInvalid, err)
 	}
 
 	database := &postgresv1alpha1.Database{}
 	if err := r.Get(ctx, types.NamespacedName{Name: backup.Spec.DatabaseRef.Name, Namespace: backup.Namespace}, database); err != nil {
-		return fmt.Errorf("failed to get database %s: %w", backup.Spec.DatabaseRef.Name, err)
+		return time.Time{}, fmt.Errorf("failed to get database %s: %w", backup.Spec.DatabaseRef.Name, err)
 	}
 
 	cluster := &postgresv1alpha1.Cluster{}
 	if err := r.Get(ctx, types.NamespacedName{Name: database.Spec.ClusterRef.Name, Namespace: backup.Namespace}, cluster); err != nil {
-		return fmt.Errorf("failed to get cluster %s: %w", database.Spec.ClusterRef.Name, err)
+		return time.Time{}, fmt.Errorf("failed to get cluster %s: %w", database.Spec.ClusterRef.Name, err)
 	}
 
 	clusterSecretName := cluster.Name + "-credentials"
@@ -183,11 +207,11 @@ func (r *BackupReconciler) reconcileLogicalBackup(ctx context.Context, backup *p
 		postgresv1alpha1.BackupRunTypeData,
 	} {
 		if err := r.reconcileLogicalCronJob(ctx, backup, cluster, database, clusterSecretName, schedule, runType); err != nil {
-			return err
+			return time.Time{}, err
 		}
 	}
 
-	return nil
+	return schedule.holdUntil(time.Now()), nil
 }
 
 func (r *BackupReconciler) reconcileLogicalCronJob(
@@ -196,7 +220,7 @@ func (r *BackupReconciler) reconcileLogicalCronJob(
 	cluster *postgresv1alpha1.Cluster,
 	database *postgresv1alpha1.Database,
 	clusterSecretName string,
-	schedule string,
+	schedule backupSchedule,
 	runType postgresv1alpha1.BackupRunType,
 ) error {
 	cronName := fmt.Sprintf("%s-%s", backup.Name, string(runType))
@@ -249,7 +273,8 @@ echo "Uploaded to $DEST"
 			},
 		},
 		Spec: batchv1.CronJobSpec{
-			Schedule:                   schedule,
+			Schedule:                   schedule.cron,
+			TimeZone:                   schedule.timeZone,
 			ConcurrencyPolicy:          batchv1.ForbidConcurrent,
 			SuccessfulJobsHistoryLimit: &successHistory,
 			FailedJobsHistoryLimit:     &failureHistory,
@@ -347,15 +372,16 @@ echo "Uploaded to $DEST"
 		return err
 	}
 
-	return r.applyCronJob(ctx, cronjob)
+	return r.applyCronJob(ctx, cronjob, schedule.holdUntil(time.Now()))
 }
 
 // applyCronJob creates the CronJob, or converges an existing one onto the
 // desired spec. A hash of the desired spec is kept in an annotation, so the
 // CronJob is only rewritten when what the operator generates changes (for
 // example after an operator upgrade, or a Cluster image/port change), never
-// because of API-server defaulting. spec.suspend is left as the user set it.
-func (r *BackupReconciler) applyCronJob(ctx context.Context, desired *batchv1.CronJob) error {
+// because of API-server defaulting. spec.suspend is left as the user set it,
+// except while holdUntil is set (see holdCronJob).
+func (r *BackupReconciler) applyCronJob(ctx context.Context, desired *batchv1.CronJob, holdUntil time.Time) error {
 	hash, err := cronJobSpecHash(desired)
 	if err != nil {
 		return err
@@ -368,28 +394,68 @@ func (r *BackupReconciler) applyCronJob(ctx context.Context, desired *batchv1.Cr
 	existing := &batchv1.CronJob{}
 	err = r.Get(ctx, types.NamespacedName{Name: desired.Name, Namespace: desired.Namespace}, existing)
 	if apierrors.IsNotFound(err) {
+		holdCronJob(desired, holdUntil)
 		return r.Create(ctx, desired)
 	}
 	if err != nil {
 		return err
 	}
-	if existing.Annotations[annotationSpecHash] == hash {
-		return nil
-	}
-
-	suspend := existing.Spec.Suspend
-	existing.Spec = desired.Spec
-	existing.Spec.Suspend = suspend
-	if existing.Labels == nil {
-		existing.Labels = map[string]string{}
-	}
-	maps.Copy(existing.Labels, desired.Labels)
 	if existing.Annotations == nil {
 		existing.Annotations = map[string]string{}
 	}
-	existing.Annotations[annotationSpecHash] = hash
+	changed := false
+	if existing.Annotations[annotationSpecHash] != hash {
+		suspend := existing.Spec.Suspend
+		existing.Spec = desired.Spec
+		existing.Spec.Suspend = suspend
+		if existing.Labels == nil {
+			existing.Labels = map[string]string{}
+		}
+		maps.Copy(existing.Labels, desired.Labels)
+		existing.Annotations[annotationSpecHash] = hash
+		changed = true
+	}
+	if holdCronJob(existing, holdUntil) {
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
 	logf.FromContext(ctx).Info("Updating backup CronJob", "cronjob", existing.Name)
 	return r.Update(ctx, existing)
+}
+
+// holdCronJob keeps a CronJob suspended until its schedule rule's first
+// occurrence (holdUntil; zero once due), so no Job runs before DTSTART. It
+// lifts only a suspension it set itself (marked by annotationHeldUntil): a
+// CronJob the user suspended stays suspended, and one the user resumes is
+// not suspended again. It is lifted at, not before, the first occurrence:
+// the CronJob controller then runs that occurrence as a missed schedule,
+// where lifting it earlier would run the last occurrence before DTSTART.
+// It reports whether it changed the CronJob.
+func holdCronJob(cj *batchv1.CronJob, holdUntil time.Time) bool {
+	if cj.Annotations == nil {
+		cj.Annotations = map[string]string{}
+	}
+	value, held := cj.Annotations[annotationHeldUntil]
+	switch {
+	case !holdUntil.IsZero() && held:
+		want := holdUntil.UTC().Format(time.RFC3339)
+		if value == want {
+			return false
+		}
+		cj.Annotations[annotationHeldUntil] = want
+		return true
+	case !holdUntil.IsZero() && (cj.Spec.Suspend == nil || !*cj.Spec.Suspend):
+		cj.Annotations[annotationHeldUntil] = holdUntil.UTC().Format(time.RFC3339)
+		cj.Spec.Suspend = new(true)
+		return true
+	case holdUntil.IsZero() && held:
+		delete(cj.Annotations, annotationHeldUntil)
+		cj.Spec.Suspend = new(false)
+		return true
+	}
+	return false
 }
 
 // cronJobSpecHash hashes the operator-generated CronJob spec.

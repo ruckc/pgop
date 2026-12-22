@@ -19,7 +19,9 @@ spec:
   type: logical
   databaseRef:
     name: myapp
-  schedule: "0 2 * * *"        # schema and data dumps share one schedule
+  scheduleRule: |              # schema and data dumps share one schedule
+    DTSTART;TZID=Europe/London:20260101T020000
+    RRULE:FREQ=DAILY
   destination:
     type: s3
     s3:
@@ -57,6 +59,77 @@ Things to know about logical backups:
 - Take a dump now with
   `kubectl create job myapp-data-now --from=cronjob/myapp-backup-data`.
 
+## Schedules
+
+A schedule is an [RFC 5545](https://www.rfc-editor.org/rfc/rfc5545#section-3.3.10)
+recurrence (the iCalendar format), in two lines: `DTSTART` with a time zone,
+then `RRULE`:
+
+```yaml
+scheduleRule: |                       # logical
+  DTSTART;TZID=America/New_York:20260105T013000
+  RRULE:FREQ=WEEKLY;BYDAY=MO,TH
+physical:
+  fullScheduleRule: |                 # physical: full backups
+    DTSTART:20260104T020000Z
+    RRULE:FREQ=WEEKLY;BYDAY=SU
+  incrementalScheduleRule: |          # physical: incremental backups
+    DTSTART:20260105T020000Z
+    RRULE:FREQ=DAILY;BYHOUR=2,14;BYMINUTE=0
+```
+
+| Field | CronJobs | Default (with neither field) |
+|-------|----------|------------------------------|
+| `scheduleRule` (deprecated: `schedule`) | `<backup>-schema`, `<backup>-data` | daily at 02:00 |
+| `physical.fullScheduleRule` (deprecated: `physical.fullSchedule`) | `<backup>-full` | Sundays at 02:00 |
+| `physical.incrementalScheduleRule` (deprecated: `physical.incrementalSchedule`) | `<backup>-incremental` | Monday to Saturday at 02:00 |
+
+The defaults run in the time zone of the kube-controller-manager (usually
+UTC), as the cron fields do.
+
+pgop runs each rule as a CronJob: it writes the CronJob's `schedule` from the
+rule and sets its `timeZone` to the rule's zone, so the backups follow the
+zone's daylight-saving changes. `kubectl get cronjob` shows what a rule became.
+
+- **`DTSTART`** needs a time zone: `DTSTART;TZID=Area/City:YYYYMMDDTHHMMSS`
+  (an IANA zone) or a UTC time, `DTSTART:YYYYMMDDTHHMMSSZ`. Seconds must be `00`.
+  It gives the time, and for a weekly, monthly or yearly rule the weekday or
+  date, that `BYHOUR`, `BYMINUTE`, `BYDAY`, `BYMONTHDAY` and `BYMONTH` do not
+  set, as RFC 5545 says.
+- **No backup runs before `DTSTART`.** While the rule's first run is still
+  ahead, pgop keeps its CronJobs suspended (`spec.suspend: true`, annotation
+  `pgop.ruck.io/held-until`) and says so in the Backup's `Available` message.
+  At the first run it resumes them, and the CronJob runs that backup at once.
+  pgop resumes only the CronJobs it suspended: a CronJob you suspended stays
+  suspended. To keep a held CronJob suspended beyond its first run, suspend
+  it and remove the annotation.
+- **Only rules a CronJob runs exactly are accepted.** Anything else makes the
+  Backup `Available=False` with reason `Invalid` and a message that names the
+  part, and its CronJobs are left as they were:
+
+  | Accepted | Refused |
+  |----------|---------|
+  | `FREQ` `HOURLY`, `DAILY`, `WEEKLY`, `MONTHLY`, `YEARLY` | `MINUTELY`, `SECONDLY` |
+  | `INTERVAL=1` | other intervals: list the hours or days instead |
+  | `BYMINUTE`, `BYHOUR`, `BYMONTH` | `BYSECOND` other than 0, `BYSETPOS`, `BYWEEKNO`, `BYYEARDAY` |
+  | `BYDAY` with plain weekdays (`MO,FR`) | weekdays with a number (`1MO`, `-1FR`) |
+  | `BYMONTHDAY` from 1 to 31 | negative days; `BYDAY` together with `BYMONTHDAY` |
+  | `WKST` (no effect with `INTERVAL=1`) | `COUNT` and `UNTIL`: a backup schedule does not end; delete or suspend the Backup |
+  | one `DTSTART` and one `RRULE` | `EXDATE`, `RDATE`, `EXRULE`, a second `RRULE`, a floating `DTSTART` |
+
+  A rule that never runs (for example `FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30`)
+  is refused too.
+- **Daylight-saving changes:** a run in the hour the clocks skip, or in the
+  hour they repeat, happens as the CronJob controller does it, which may
+  differ from RFC 5545 (which moves a skipped time forward and runs a
+  repeated one once). Keep backups out of 01:00 to 03:00 local time if that
+  matters, or use a UTC `DTSTART`.
+- A rule takes precedence over the deprecated cron field next to it, which is
+  then ignored. The cron fields keep working, in the kube-controller-manager's
+  time zone and without a start.
+- Suspending a CronJob yourself (`kubectl patch cronjob ... -p '{"spec":{"suspend":true}}'`)
+  is kept across reconciles and operator upgrades.
+
 ## Physical backups (pgBackRest)
 
 ```yaml
@@ -69,8 +142,12 @@ spec:
   clusterRef:
     name: my-cluster
   physical:
-    fullSchedule: "0 2 * * 0"          # default: Sundays 02:00
-    incrementalSchedule: "0 2 * * 1-6" # default: the other days
+    fullScheduleRule: |                # default: Sundays 02:00
+      DTSTART;TZID=Europe/London:20260104T020000
+      RRULE:FREQ=WEEKLY;BYDAY=SU
+    incrementalScheduleRule: |         # default: the other days
+      DTSTART;TZID=Europe/London:20260105T020000
+      RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA
     # image: ghcr.io/ruckc/pgop-pgbackrest:2.60.1   # default
     # archivePushQueueMax: 4Gi       # default: a quarter of the volume size
     # postgresImageIncludesPgbackrest: true   # only for a custom Cluster image, see Images

@@ -125,7 +125,25 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
-## Unreleased: PostgreSQL 16 and 17 without root
+## Unreleased: backup schedules as RFC 5545 rules
+
+- Backups take their schedules as RFC 5545 recurrences (`DTSTART;TZID=...` and
+  `RRULE:...`) in the new fields `spec.scheduleRule`,
+  `spec.physical.fullScheduleRule` and `spec.physical.incrementalScheduleRule`.
+  pgop writes them to the CronJobs with the rule's time zone. **Apply the new
+  CRDs** (step 3 above): with the old ones the API server drops the new fields
+  and the Backup keeps its cron schedule.
+- The cron fields `spec.schedule`, `spec.physical.fullSchedule` and
+  `spec.physical.incrementalSchedule` are deprecated. They keep working, and
+  existing Backups and their CronJobs do not change.
+- The CRD no longer fills in `physical.fullSchedule` (`0 2 * * 0`) and
+  `physical.incrementalSchedule` (`0 2 * * 1-6`) on new Backups. The
+  operator applies the same defaults, so the CronJobs are the same; only the
+  stored Backup no longer shows them.
+
+See [Backups → Schedules](user-guide/backups.md#schedules).
+
+## v1.6.0: PostgreSQL 16 and 17 without root
 
 - New PostgreSQL 16 and 17 Clusters keep their data in `/var/lib/postgresql/data/pgdata`
   instead of at the volume's root, and run without the root `volume-permissions`
