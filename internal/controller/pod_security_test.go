@@ -265,14 +265,20 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		Expect(sts.Generation).To(Equal(gen), "converged: no further rollout")
 	})
 
-	It("removes the token from one existing Cluster at a time", func() {
+	It("rolls an upgrade (token and password-sync hook) out to one existing Cluster at a time", func() {
 		r, first := create("postgres:18", nil)
 		_, second := create("postgres:18", nil)
 		dropToken := func(nn types.NamespacedName) {
 			sts := &appsv1.StatefulSet{}
 			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
 			sts.Spec.Template.Spec.AutomountServiceAccountToken = nil
+			sts.Spec.Template.Spec.Containers[0].Lifecycle.PostStart.Exec.Command = []string{"sh", "-c", "old-hook"}
 			Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		}
+		hook := func(nn types.NamespacedName) string {
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			return sts.Spec.Template.Spec.Containers[0].Lifecycle.PostStart.Exec.Command[2]
 		}
 		token := func(nn types.NamespacedName) *bool {
 			sts := &appsv1.StatefulSet{}
@@ -290,6 +296,7 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: second})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(token(second)).To(BeNil())
+		Expect(hook(second)).To(Equal("old-hook"), "the whole upgrade waits, not only the token")
 		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
 		Expect(res.RequeueAfter).To(BeNumerically("<=", tokenRolloutRecheck))
 
@@ -303,6 +310,7 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: second})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(token(second)).To(HaveValue(BeFalse()))
+		Expect(hook(second)).To(Equal(passwordSyncScript))
 	})
 
 	It("lets the token removal ride along, and moves on after a while or when the previous one is gone", func() {

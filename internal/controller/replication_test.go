@@ -158,7 +158,7 @@ var _ = Describe("Replication helpers", func() {
 		cmd := operatorPasswordSyncLifecycle().PostStart.Exec.Command
 		Expect(cmd).To(Equal([]string{"sh", "-c", passwordSyncScript}))
 		sum := sha256.Sum256([]byte(passwordSyncScript))
-		Expect(hex.EncodeToString(sum[:])).To(Equal("c939d7d8d94b70be35dd32bcb780e5c1b8024e4fe66f9ff5c3b01cad612fbde0"))
+		Expect(hex.EncodeToString(sum[:])).To(Equal("554f0ed411eb953b6639e8d32a8b7569e3223f7a3ba74a3fff1b2b7824799341"))
 	})
 
 	Describe("the password-sync hook script", func() {
@@ -168,7 +168,7 @@ var _ = Describe("Replication helpers", func() {
 		// fails when it is empty), and any other psql call records its stdin.
 		// Returns the recorded psql arguments and stdin ("" when no SQL was
 		// sent).
-		runHook := func(version, recovery string, signal bool) (argv, stdin string) {
+		runHook := func(version, recovery string, signal bool, alterFails ...int) (argv, stdin string) {
 			dir := GinkgoT().TempDir()
 			bin := filepath.Join(dir, "bin")
 			pgdata := filepath.Join(dir, "pgdata")
@@ -178,6 +178,11 @@ var _ = Describe("Replication helpers", func() {
 				Expect(os.WriteFile(filepath.Join(pgdata, "recovery.signal"), nil, 0o600)).To(Succeed())
 			}
 			Expect(os.WriteFile(filepath.Join(bin, "pg_isready"), []byte("#!/bin/sh\nexit 0\n"), 0o755)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(bin, "sleep"), []byte("#!/bin/sh\nexit 0\n"), 0o755)).To(Succeed())
+			fails := 0
+			if len(alterFails) > 0 {
+				fails = alterFails[0]
+			}
 			Expect(os.WriteFile(filepath.Join(bin, "psql"), []byte(`#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a" >> "$FAKE_DIR/argv"; done
 case " $* " in
@@ -185,6 +190,8 @@ case " $* " in
 *" -tAc "*) [ -n "$FAKE_RECOVERY" ] || exit 2; printf '%s\n' "$FAKE_RECOVERY"; exit 0 ;;
 esac
 cat > "$FAKE_DIR/stdin"
+n=$(cat "$FAKE_DIR/alters" 2>/dev/null || echo 0); echo $((n + 1)) > "$FAKE_DIR/alters"
+[ "$n" -ge "$FAKE_ALTER_FAILS" ]
 `), 0o755)).To(Succeed())
 			cmd := exec.Command("/bin/sh", "-c", passwordSyncScript)
 			cmd.Env = []string{
@@ -195,9 +202,14 @@ cat > "$FAKE_DIR/stdin"
 				"FAKE_DIR=" + dir,
 				"FAKE_VERSION=" + version,
 				"FAKE_RECOVERY=" + recovery,
+				fmt.Sprintf("FAKE_ALTER_FAILS=%d", fails),
 			}
 			out, err := cmd.CombinedOutput()
-			Expect(err).NotTo(HaveOccurred(), string(out))
+			if fails >= 30 {
+				Expect(err).To(HaveOccurred(), "gives up after 30 failed attempts")
+			} else {
+				Expect(err).NotTo(HaveOccurred(), string(out))
+			}
 			a, _ := os.ReadFile(filepath.Join(dir, "argv"))
 			in, _ := os.ReadFile(filepath.Join(dir, "stdin"))
 			return string(a), string(in)
@@ -226,6 +238,15 @@ cat > "$FAKE_DIR/stdin"
 					"SET log_min_error_statement = 'panic';\n"+
 					"ALTER ROLE \"pgop\" WITH PASSWORD 'it''s \"x\" $HOME `id` \\ ;--\n';\n"), version)
 			}
+		})
+
+		It("retries an ALTER ROLE that fails while a temporary server shuts down, and gives up after 30", func() {
+			dirOf := func(argv string) int { return strings.Count(argv, "pg_is_in_recovery()") }
+			argv, stdin := runHook("17.2", "f", false, 2)
+			Expect(stdin).To(ContainSubstring("ALTER ROLE"))
+			Expect(dirOf(argv)).To(Equal(3), "the recovery check runs again before each retry")
+			argv, _ = runHook("17.2", "f", false, 30)
+			Expect(dirOf(argv)).To(Equal(30))
 		})
 
 		It("changes nothing unless the server reports it is not in recovery", func() {

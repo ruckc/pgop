@@ -74,8 +74,8 @@ type ClusterReconciler struct {
 	// override it since envtest runs no PostgreSQL.
 	ProbeServerCertificate func(ctx context.Context, addr, serverName string) ([]byte, error)
 
-	// tokenRollout restarts the Clusters that lose their ServiceAccount
-	// token one at a time (see mayRemoveToken).
+	// tokenRollout restarts the Clusters one at a time for the template
+	// changes of an operator upgrade (see rollOutUpgrade).
 	tokenRollout tokenRollout
 
 	// ReloadServerConfig runs pg_reload_conf() using cfg. Optional; defaults
@@ -1566,11 +1566,12 @@ func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1
 		changed = true
 	}
 
-	removed, err := r.removeToken(ctx, sts, templateBefore, tokenWaiting)
-	if err != nil {
+	// Undoes the upgrade-only changes made above while they wait for their
+	// turn; the comparison below then finds no template change.
+	if _, err := r.rollOutUpgrade(ctx, sts, templateBefore, tokenWaiting); err != nil {
 		return err
 	}
-	changed = changed || removed
+	changed = changed || !apiequality.Semantic.DeepEqual(templateBefore, &sts.Spec.Template)
 
 	if !changed && !metaChanged {
 		return nil
@@ -1707,6 +1708,12 @@ func operatorPasswordSyncLifecycle() *corev1.Lifecycle {
 // nothing, and the operator restarts a primary that still rejects its
 // password (checkOperatorLogin, restartPrimaryForPasswordSync).
 //
+// A failed ALTER ROLE is retried (up to 30 times) from pg_isready on: on a
+// new volume the image's entrypoint runs initdb with a temporary server,
+// which pg_isready also reaches and which shuts down while the hook talks
+// to it. Failing at once made the kubelet kill the container on a new
+// Cluster's first start (FailedPostStartHook).
+//
 // The password never appears in a command line (ps) or in the SQL text the
 // server could log: psql reads it from the environment (\getenv, psql 15+)
 // and quotes it itself (:'pgop_password'), and the statement logging of the
@@ -1714,6 +1721,8 @@ func operatorPasswordSyncLifecycle() *corev1.Lifecycle {
 // shell quotes the password (printf is a shell builtin, so it never shows up
 // in ps) and feeds the statement through stdin. psql -X ignores ~/.psqlrc.
 const passwordSyncScript = `if [ -e "$PGDATA/standby.signal" ] || [ -e "$PGDATA/recovery.signal" ]; then exit 0; fi
+tries=0
+while :; do
 until pg_isready -q -U "$POSTGRES_USER" -d postgres 2>/dev/null; do sleep 1; done
 if [ "$(psql -X -U "$POSTGRES_USER" -d postgres -tAc 'SELECT pg_is_in_recovery()')" != f ]; then exit 0; fi
 case "$(psql -X -V)" in
@@ -1734,7 +1743,11 @@ SET log_min_error_statement = 'panic';
 ALTER ROLE :"pgop_user" WITH PASSWORD :'pgop_password';
 SQL
 	;;
-esac
+esac && exit 0
+tries=$((tries + 1))
+[ "$tries" -lt 30 ] || exit 1
+sleep 1
+done
 `
 
 // isStatefulSetReady reports whether the Cluster accepts connections: its

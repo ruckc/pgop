@@ -127,6 +127,10 @@ Keep them if you use them, or delete them as well.
 
 ## Unreleased: no ServiceAccount token in database pods
 
+- The password-sync `postStart` hook retries when PostgreSQL goes away while
+  it runs. On a new Cluster's first start it could catch the temporary
+  server the image runs during `initdb`, fail, and make the kubelet restart
+  the container once (event `FailedPostStartHook`).
 - PostgreSQL pods, and the backup and restore Jobs, no longer mount a
   ServiceAccount token (`automountServiceAccountToken: false`). Nothing pgop
   runs in them used it. **Check for sidecars injected into the namespace
@@ -135,7 +139,7 @@ Keep them if you use them, or delete them as well.
   restart. IRSA and EKS Pod Identity inject their own token and keep
   working.
 - **Every existing Cluster restarts once** after the upgrade, because its pod
-  template changes. Its database is unavailable while the primary's pod
+  template changes (both changes above, in one restart). Its database is unavailable while the primary's pod
   restarts: typically a minute or two, longer if the volume has to move
   to another node (detaching and attaching a block volume can take
   several minutes) or PostgreSQL replays WAL. With replicas the
