@@ -153,7 +153,7 @@ Keep them if you use them, or delete them as well.
   If the operator restarts meanwhile, the next Cluster goes at once. With
   many Clusters the whole upgrade takes about their number times one
   rollout. A Cluster that restarts for a parameter or TLS change while it
-  waits drops the token in that restart.
+  waits gets both changes in that restart.
 
 See [Pod security](user-guide/clusters.md#pod-security).
 

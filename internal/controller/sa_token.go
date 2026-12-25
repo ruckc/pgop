@@ -126,11 +126,16 @@ func upgradeOnly(before, after *corev1.PodTemplateSpec) bool {
 	return apiequality.Semantic.DeepEqual(b, after)
 }
 
-// dropToken sets automountServiceAccountToken: false on a pod template that
-// is changed anyway (a restart patch), so the token removal rides along
-// instead of costing a second restart later.
-func dropToken(spec *corev1.PodSpec) {
+// applyUpgrade makes an operator upgrade's template changes (see
+// rollOutUpgrade) to a pod template that is changed anyway (a restart
+// patch), so they ride along instead of costing a second restart later: no
+// ServiceAccount token, and the current password-sync hook on the postgres
+// container (the first).
+func applyUpgrade(spec *corev1.PodSpec) {
 	spec.AutomountServiceAccountToken = new(false)
+	if len(spec.Containers) > 0 {
+		spec.Containers[0].Lifecycle = operatorPasswordSyncLifecycle()
+	}
 }
 
 // tokenRecheck is when a Cluster waiting for its turn (see rollOutUpgrade)
