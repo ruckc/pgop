@@ -205,6 +205,7 @@ func (r *BackupReconciler) physicalCronJob(backup *postgresv1alpha1.Backup, clus
 					Template: corev1.PodTemplateSpec{
 						ObjectMeta: metav1.ObjectMeta{Labels: labels},
 						Spec: corev1.PodSpec{
+							AutomountServiceAccountToken: new(false),
 							// Never: a failed attempt's pod (and its log) is
 							// kept; the Job retries in a new pod.
 							RestartPolicy:   corev1.RestartPolicyNever,

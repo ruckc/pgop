@@ -60,6 +60,7 @@ After editing `*_types.go` or `+kubebuilder:` markers, always run `make manifest
 - Controllers watch owned resources with `.Owns()` so mutations trigger re-reconciliation.
 - Status uses `metav1.Condition` with `meta.SetStatusCondition`.
 - Pods run as UID 999 (postgres), non-root, drop ALL capabilities, RuntimeDefault seccomp. `runAsNonRoot` is set on each long-running container (not the pod). Exception: the `volume-permissions` init container runs as root (drops ALL, adds back only CHOWN, FOWNER, DAC_OVERRIDE) only for PG<=17 Clusters created before v1.6.0 (data at the volume root; new ones use the `pgdata` subdirectory, `status.dataLayout: Subdirectory`) and during a `podSecurity` UID/GID change.
+- Every pod pgop creates (StatefulSet, backup and restore Jobs) sets `automountServiceAccountToken: false`: nothing in them may use the Kubernetes API; that work belongs in the operator.
 
 ## Scaffold Rules
 

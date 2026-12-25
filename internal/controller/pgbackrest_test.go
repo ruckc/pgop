@@ -551,6 +551,7 @@ var _ = Describe("Physical backups (envtest)", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: backup.Name + "-full", Namespace: ns}, cj)).To(Succeed())
 		Expect(cj.Spec.Schedule).To(Equal("0 2 * * 0"))
 		Expect(cj.Spec.JobTemplate.Labels).To(HaveKeyWithValue(labelBackupType, "full"))
+		Expect(cj.Spec.JobTemplate.Spec.Template.Spec.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
 		pod := cj.Spec.JobTemplate.Spec.Template.Spec
 		c := pod.Containers[0]
 		Expect(c.Image).To(Equal("example.com/pgbackrest:custom"))

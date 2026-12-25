@@ -245,6 +245,66 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		Expect(sts.Generation).To(Equal(gen))
 	})
 
+	It("mounts no ServiceAccount token, also on a StatefulSet created before", func() {
+		r, nn := create("postgres:18", nil)
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		Expect(sts.Spec.Template.Spec.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
+
+		By("converging a StatefulSet without the field once")
+		sts.Spec.Template.Spec.AutomountServiceAccountToken = nil
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		Expect(sts.Spec.Template.Spec.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
+		gen := sts.Generation
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		Expect(sts.Generation).To(Equal(gen), "converged: no further rollout")
+	})
+
+	It("removes the token from one existing Cluster at a time", func() {
+		r, first := create("postgres:18", nil)
+		_, second := create("postgres:18", nil)
+		dropToken := func(nn types.NamespacedName) {
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			sts.Spec.Template.Spec.AutomountServiceAccountToken = nil
+			Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		}
+		token := func(nn types.NamespacedName) *bool {
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			return sts.Spec.Template.Spec.AutomountServiceAccountToken
+		}
+		dropToken(first)
+		dropToken(second)
+
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: first})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(token(first)).To(HaveValue(BeFalse()))
+
+		By("waiting while the first one rolls out")
+		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: second})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(token(second)).To(BeNil())
+		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(res.RequeueAfter).To(BeNumerically("<=", tokenRolloutRecheck))
+
+		By("going once the first one's pods are updated and ready")
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, first, sts)).To(Succeed())
+		sts.Status.ObservedGeneration = sts.Generation
+		sts.Status.Replicas, sts.Status.ReadyReplicas, sts.Status.UpdatedReplicas = 1, 1, 1
+		sts.Status.CurrentRevision, sts.Status.UpdateRevision = "r2", "r2"
+		Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: second})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(token(second)).To(HaveValue(BeFalse()))
+	})
+
 	It("refuses to remove podSecurity unless it is 999:999", func() {
 		_, nn := create("postgres:18", &postgresv1alpha1.PodSecuritySpec{RunAsUser: 70, RunAsGroup: 70})
 		c := &postgresv1alpha1.Cluster{}

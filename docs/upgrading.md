@@ -125,7 +125,25 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
-## Unreleased: backup schedules as RFC 5545 rules
+## Unreleased: no ServiceAccount token in database pods
+
+- PostgreSQL pods, and the backup and restore Jobs, no longer mount a
+  ServiceAccount token (`automountServiceAccountToken: false`). Nothing in
+  them used it.
+- **Every existing Cluster restarts once** after the upgrade, because its pod
+  template changes. A Cluster with one replica is unavailable while its pod
+  restarts, usually well under a minute, longer if PostgreSQL has to
+  replay WAL. With replicas, the StatefulSet restarts the pods one by one.
+- The Clusters restart **one at a time**: the operator changes the next
+  Cluster's StatefulSet only once the previous one's pods are all updated
+  and ready (or after 15 minutes, so a Cluster whose pods never get ready
+  does not hold up the others). A Cluster whose StatefulSet changes for
+  another reason at the same time takes the change along without waiting.
+  If the operator restarts meanwhile, the next Cluster goes at once.
+
+See [Pod security](user-guide/clusters.md#pod-security).
+
+## v1.7.0: backup schedules as RFC 5545 rules
 
 - Backups take their schedules as RFC 5545 recurrences (`DTSTART;TZID=...` and
   `RRULE:...`) in the new fields `spec.scheduleRule`,

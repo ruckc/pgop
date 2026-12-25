@@ -74,6 +74,10 @@ type ClusterReconciler struct {
 	// override it since envtest runs no PostgreSQL.
 	ProbeServerCertificate func(ctx context.Context, addr, serverName string) ([]byte, error)
 
+	// tokenRollout restarts the Clusters that lose their ServiceAccount
+	// token one at a time (see mayRemoveToken).
+	tokenRollout tokenRollout
+
 	// ReloadServerConfig runs pg_reload_conf() using cfg. Optional; defaults
 	// to a real PostgreSQL connection. Tests override it.
 	ReloadServerConfig func(ctx context.Context, cfg postgres.ConnectionConfig) error
@@ -239,7 +243,8 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	} // else reconcileStatefulSet reports the layout error
 
 	// Reconcile StatefulSet
-	if err := r.reconcileStatefulSet(ctx, cluster, secret, replication, backup, backupState, growthRefused); err != nil {
+	var tokenWaiting bool
+	if err := r.reconcileStatefulSet(ctx, cluster, secret, replication, backup, backupState, growthRefused, &tokenWaiting); err != nil {
 		log.Error(err, "Failed to reconcile StatefulSet")
 		return r.updateStatus(ctx, cluster, false, err)
 	}
@@ -300,7 +305,8 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if tlsPending {
 		result.RequeueAfter = shorterRequeue(result.RequeueAfter, 10*time.Second)
 	}
-	for _, recheck := range []time.Duration{parametersRecheck, replicationRecheck, archiveRecheck, storageRecheckAfter} {
+	for _, recheck := range []time.Duration{parametersRecheck, replicationRecheck, archiveRecheck, storageRecheckAfter,
+		tokenRecheck(tokenWaiting)} {
 		if recheck > 0 {
 			result.RequeueAfter = shorterRequeue(result.RequeueAfter, recheck)
 		}
@@ -935,7 +941,8 @@ func (r *ClusterReconciler) reconcileService(ctx context.Context, cluster *postg
 }
 
 func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *postgresv1alpha1.Cluster, secret *corev1.Secret,
-	replication bool, backup *postgresv1alpha1.Backup, backupState physicalBackupState, growthRefused bool) error {
+	replication bool, backup *postgresv1alpha1.Backup, backupState physicalBackupState, growthRefused bool,
+	tokenWaiting *bool) error {
 	stsName := cluster.Name
 
 	// Set defaults
@@ -1053,7 +1060,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 			replicas = 0
 		}
 		if err := r.convergeStatefulSet(ctx, sts, metaChanged, replicas, labels, containers, initContainers,
-			volumes, postgresPodSecurityContext(cluster), desiredPVCRetentionPolicy(cluster)); err != nil {
+			volumes, postgresPodSecurityContext(cluster), desiredPVCRetentionPolicy(cluster), tokenWaiting); err != nil {
 			return err
 		}
 		// Once every pod has run the ownership change, record the new owner:
@@ -1121,10 +1128,12 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 					Labels: labels,
 				},
 				Spec: corev1.PodSpec{
-					SecurityContext: postgresPodSecurityContext(cluster),
-					InitContainers:  initContainers,
-					Containers:      containers,
-					Volumes:         volumes,
+					// Nothing in the pod talks to the Kubernetes API.
+					AutomountServiceAccountToken: new(false),
+					SecurityContext:              postgresPodSecurityContext(cluster),
+					InitContainers:               initContainers,
+					Containers:                   containers,
+					Volumes:                      volumes,
 				},
 			},
 			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
@@ -1512,7 +1521,8 @@ func postgresProbe(periodSeconds, failureThreshold int32) *corev1.Probe {
 // pod rollouts.
 func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1.StatefulSet, metaChanged bool, replicas int32, labels map[string]string,
 	containers []corev1.Container, initContainers []corev1.Container, volumes []corev1.Volume, podSecurity *corev1.PodSecurityContext,
-	retention *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy) error {
+	retention *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy, tokenWaiting *bool) error {
+	templateBefore := sts.Spec.Template.DeepCopy()
 	// Init containers are operator-owned (only the replication bootstrap).
 	// They are compared like the main container, so server-side defaults do
 	// not cause a perpetual diff.
@@ -1554,6 +1564,12 @@ func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1
 	if convergeContainerList(&sts.Spec.Template.Spec.Containers, containers) {
 		changed = true
 	}
+
+	removed, err := r.removeToken(ctx, sts, templateBefore, tokenWaiting)
+	if err != nil {
+		return err
+	}
+	changed = changed || removed
 
 	if !changed && !metaChanged {
 		return nil

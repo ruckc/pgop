@@ -323,6 +323,7 @@ var _ = Describe("Backup schedule rules (envtest)", func() {
 			Expect(cj.Spec.Schedule).To(Equal(fmt.Sprintf("%d %d * * *", first.Minute(), first.Hour())))
 			Expect(cj.Spec.TimeZone).To(HaveValue(Equal("Etc/UTC")))
 			Expect(cj.Spec.Suspend).To(HaveValue(BeTrue()))
+			Expect(cj.Spec.JobTemplate.Spec.Template.Spec.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
 		}
 	})
 
