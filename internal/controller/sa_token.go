@@ -27,7 +27,10 @@ const tokenRolloutRecheck = 30 * time.Second
 // ServiceAccount token from StatefulSets created before v1.8.0: on its own,
 // that change restarts one Cluster at a time, each once the previous one's
 // pods are all updated and ready. The state is in memory (one operator
-// leader); after an operator restart the next Cluster goes at once.
+// leader); after an operator restart the next Cluster goes at once. It
+// relies on one reconcile worker (MaxConcurrentReconciles 1, the default):
+// with more, a grant whose Update has not landed yet would make the previous
+// StatefulSet look rolled out, and two Clusters could restart at once.
 type tokenRollout struct {
 	mu   sync.Mutex
 	last types.NamespacedName
@@ -41,7 +44,8 @@ func (r *ClusterReconciler) mayRemoveToken(ctx context.Context, sts *appsv1.Stat
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	key := client.ObjectKeyFromObject(sts)
-	if t.last.Name != "" && t.last != key && time.Since(t.at) < tokenRolloutWait {
+	now := r.now()
+	if t.last.Name != "" && t.last != key && now.Sub(t.at) < tokenRolloutWait {
 		var reader client.Reader = r.Client
 		if r.APIReader != nil {
 			reader = r.APIReader
@@ -58,12 +62,14 @@ func (r *ClusterReconciler) mayRemoveToken(ctx context.Context, sts *appsv1.Stat
 			return false, nil
 		}
 	}
-	t.last, t.at = key, time.Now()
+	t.last, t.at = key, now
 	return true, nil
 }
 
 // rolledOut reports whether every pod of the StatefulSet runs its current
-// template and is ready.
+// template and is ready. pgop never sets an update strategy: a StatefulSet
+// someone switched to OnDelete or partitioned never looks rolled out, and
+// the next Cluster waits tokenRolloutWait.
 func rolledOut(sts *appsv1.StatefulSet) bool {
 	replicas := int32(1)
 	if sts.Spec.Replicas != nil {
@@ -105,4 +111,11 @@ func tokenRecheck(waiting bool) time.Duration {
 		return tokenRolloutRecheck
 	}
 	return 0
+}
+
+// dropToken sets automountServiceAccountToken: false on a pod template that
+// is changed anyway (a restart patch), so the token removal rides along
+// instead of costing a second restart later.
+func dropToken(spec *corev1.PodSpec) {
+	spec.AutomountServiceAccountToken = new(false)
 }

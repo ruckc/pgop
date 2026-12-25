@@ -693,6 +693,7 @@ func (r *ClusterReconciler) restartForTLS(ctx context.Context, cluster *postgres
 		sts.Spec.Template.Annotations = map[string]string{}
 	}
 	sts.Spec.Template.Annotations[AnnotationTLSRestart] = hash
+	dropToken(&sts.Spec.Template.Spec)
 	if err := r.Patch(ctx, sts, client.MergeFrom(base)); err != nil {
 		return err
 	}

@@ -305,6 +305,57 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		Expect(token(second)).To(HaveValue(BeFalse()))
 	})
 
+	It("lets the token removal ride along, and moves on after a while or when the previous one is gone", func() {
+		r, first := create("postgres:18", nil)
+		_, second := create("postgres:18", nil)
+		_, third := create("postgres:18", nil)
+		clock := time.Now()
+		r.Now = func() time.Time { return clock }
+		token := func(nn types.NamespacedName) *bool {
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			return sts.Spec.Template.Spec.AutomountServiceAccountToken
+		}
+		for _, nn := range []types.NamespacedName{first, second, third} {
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			sts.Spec.Template.Spec.AutomountServiceAccountToken = nil
+			Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		}
+		reconcileOK := func(nn types.NamespacedName) {
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+		}
+		reconcileOK(first)
+		Expect(token(first)).To(HaveValue(BeFalse()))
+		reconcileOK(second)
+		Expect(token(second)).To(BeNil(), "waits: the first is not rolled out")
+
+		By("riding along with another template change without waiting")
+		c := &postgresv1alpha1.Cluster{}
+		Expect(k8sClient.Get(ctx, third, c)).To(Succeed())
+		c.Spec.Image = "postgres:18-trixie"
+		Expect(k8sClient.Update(ctx, c)).To(Succeed())
+		reconcileOK(third)
+		Expect(token(third)).To(HaveValue(BeFalse()))
+
+		By("moving on once the first has had tokenRolloutWait")
+		clock = clock.Add(tokenRolloutWait + time.Second)
+		reconcileOK(second)
+		Expect(token(second)).To(HaveValue(BeFalse()))
+
+		By("not waiting for a StatefulSet that is gone")
+		_, fourth := create("postgres:18", nil)
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, fourth, sts)).To(Succeed())
+		sts.Spec.Template.Spec.AutomountServiceAccountToken = nil
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		Expect(k8sClient.Get(ctx, second, sts)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, sts)).To(Succeed())
+		reconcileOK(fourth)
+		Expect(token(fourth)).To(HaveValue(BeFalse()))
+	})
+
 	It("refuses to remove podSecurity unless it is 999:999", func() {
 		_, nn := create("postgres:18", &postgresv1alpha1.PodSecuritySpec{RunAsUser: 70, RunAsGroup: 70})
 		c := &postgresv1alpha1.Cluster{}

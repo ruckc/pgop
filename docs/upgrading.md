@@ -128,18 +128,28 @@ Keep them if you use them, or delete them as well.
 ## Unreleased: no ServiceAccount token in database pods
 
 - PostgreSQL pods, and the backup and restore Jobs, no longer mount a
-  ServiceAccount token (`automountServiceAccountToken: false`). Nothing in
-  them used it.
+  ServiceAccount token (`automountServiceAccountToken: false`). Nothing pgop
+  runs in them used it. **Check for sidecars injected into the namespace
+  that authenticate with the pod's default token**, for example the Vault
+  Agent injector with Kubernetes auth: they stop working after the
+  restart. IRSA and EKS Pod Identity inject their own token and keep
+  working.
 - **Every existing Cluster restarts once** after the upgrade, because its pod
-  template changes. A Cluster with one replica is unavailable while its pod
-  restarts, usually well under a minute, longer if PostgreSQL has to
-  replay WAL. With replicas, the StatefulSet restarts the pods one by one.
+  template changes. Its database is unavailable while the primary's pod
+  restarts: typically a minute or two, longer if the volume has to move
+  to another node (detaching and attaching a block volume can take
+  several minutes) or PostgreSQL replays WAL. With replicas the
+  StatefulSet restarts the standbys first and the primary last; pgop does
+  not switch over first, so writes stop while the primary restarts.
 - The Clusters restart **one at a time**: the operator changes the next
   Cluster's StatefulSet only once the previous one's pods are all updated
   and ready (or after 15 minutes, so a Cluster whose pods never get ready
   does not hold up the others). A Cluster whose StatefulSet changes for
   another reason at the same time takes the change along without waiting.
-  If the operator restarts meanwhile, the next Cluster goes at once.
+  If the operator restarts meanwhile, the next Cluster goes at once. With
+  many Clusters the whole upgrade takes about their number times one
+  rollout. A Cluster that restarts for a parameter or TLS change while it
+  waits drops the token in that restart.
 
 See [Pod security](user-guide/clusters.md#pod-security).
 
