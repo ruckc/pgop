@@ -281,7 +281,8 @@ func (r *RestoreReconciler) newRestoreJob(restore *postgresv1alpha1.Restore, res
 			BackoffLimit:            &backoffLimit,
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
-					RestartPolicy: corev1.RestartPolicyOnFailure,
+					AutomountServiceAccountToken: new(false),
+					RestartPolicy:                corev1.RestartPolicyOnFailure,
 				},
 			},
 		},

@@ -74,6 +74,10 @@ type ClusterReconciler struct {
 	// override it since envtest runs no PostgreSQL.
 	ProbeServerCertificate func(ctx context.Context, addr, serverName string) ([]byte, error)
 
+	// tokenRollout restarts the Clusters one at a time for the template
+	// changes of an operator upgrade (see rollOutUpgrade).
+	tokenRollout tokenRollout
+
 	// ReloadServerConfig runs pg_reload_conf() using cfg. Optional; defaults
 	// to a real PostgreSQL connection. Tests override it.
 	ReloadServerConfig func(ctx context.Context, cfg postgres.ConnectionConfig) error
@@ -239,7 +243,8 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	} // else reconcileStatefulSet reports the layout error
 
 	// Reconcile StatefulSet
-	if err := r.reconcileStatefulSet(ctx, cluster, secret, replication, backup, backupState, growthRefused); err != nil {
+	var tokenWaiting bool
+	if err := r.reconcileStatefulSet(ctx, cluster, secret, replication, backup, backupState, growthRefused, &tokenWaiting); err != nil {
 		log.Error(err, "Failed to reconcile StatefulSet")
 		return r.updateStatus(ctx, cluster, false, err)
 	}
@@ -300,7 +305,8 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if tlsPending {
 		result.RequeueAfter = shorterRequeue(result.RequeueAfter, 10*time.Second)
 	}
-	for _, recheck := range []time.Duration{parametersRecheck, replicationRecheck, archiveRecheck, storageRecheckAfter} {
+	for _, recheck := range []time.Duration{parametersRecheck, replicationRecheck, archiveRecheck, storageRecheckAfter,
+		tokenRecheck(tokenWaiting)} {
 		if recheck > 0 {
 			result.RequeueAfter = shorterRequeue(result.RequeueAfter, recheck)
 		}
@@ -687,6 +693,7 @@ func (r *ClusterReconciler) restartForTLS(ctx context.Context, cluster *postgres
 		sts.Spec.Template.Annotations = map[string]string{}
 	}
 	sts.Spec.Template.Annotations[AnnotationTLSRestart] = hash
+	applyUpgrade(&sts.Spec.Template.Spec)
 	if err := r.Patch(ctx, sts, client.MergeFrom(base)); err != nil {
 		return err
 	}
@@ -935,7 +942,8 @@ func (r *ClusterReconciler) reconcileService(ctx context.Context, cluster *postg
 }
 
 func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *postgresv1alpha1.Cluster, secret *corev1.Secret,
-	replication bool, backup *postgresv1alpha1.Backup, backupState physicalBackupState, growthRefused bool) error {
+	replication bool, backup *postgresv1alpha1.Backup, backupState physicalBackupState, growthRefused bool,
+	tokenWaiting *bool) error {
 	stsName := cluster.Name
 
 	// Set defaults
@@ -1053,7 +1061,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 			replicas = 0
 		}
 		if err := r.convergeStatefulSet(ctx, sts, metaChanged, replicas, labels, containers, initContainers,
-			volumes, postgresPodSecurityContext(cluster), desiredPVCRetentionPolicy(cluster)); err != nil {
+			volumes, postgresPodSecurityContext(cluster), desiredPVCRetentionPolicy(cluster), tokenWaiting); err != nil {
 			return err
 		}
 		// Once every pod has run the ownership change, record the new owner:
@@ -1121,10 +1129,12 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 					Labels: labels,
 				},
 				Spec: corev1.PodSpec{
-					SecurityContext: postgresPodSecurityContext(cluster),
-					InitContainers:  initContainers,
-					Containers:      containers,
-					Volumes:         volumes,
+					// Nothing in the pod talks to the Kubernetes API.
+					AutomountServiceAccountToken: new(false),
+					SecurityContext:              postgresPodSecurityContext(cluster),
+					InitContainers:               initContainers,
+					Containers:                   containers,
+					Volumes:                      volumes,
 				},
 			},
 			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
@@ -1512,7 +1522,8 @@ func postgresProbe(periodSeconds, failureThreshold int32) *corev1.Probe {
 // pod rollouts.
 func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1.StatefulSet, metaChanged bool, replicas int32, labels map[string]string,
 	containers []corev1.Container, initContainers []corev1.Container, volumes []corev1.Volume, podSecurity *corev1.PodSecurityContext,
-	retention *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy) error {
+	retention *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy, tokenWaiting *bool) error {
+	templateBefore := sts.Spec.Template.DeepCopy()
 	// Init containers are operator-owned (only the replication bootstrap).
 	// They are compared like the main container, so server-side defaults do
 	// not cause a perpetual diff.
@@ -1554,6 +1565,13 @@ func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1
 	if convergeContainerList(&sts.Spec.Template.Spec.Containers, containers) {
 		changed = true
 	}
+
+	// Undoes the upgrade-only changes made above while they wait for their
+	// turn; the comparison below then finds no template change.
+	if _, err := r.rollOutUpgrade(ctx, sts, templateBefore, tokenWaiting); err != nil {
+		return err
+	}
+	changed = changed || !apiequality.Semantic.DeepEqual(templateBefore, &sts.Spec.Template)
 
 	if !changed && !metaChanged {
 		return nil
@@ -1690,6 +1708,12 @@ func operatorPasswordSyncLifecycle() *corev1.Lifecycle {
 // nothing, and the operator restarts a primary that still rejects its
 // password (checkOperatorLogin, restartPrimaryForPasswordSync).
 //
+// A failed ALTER ROLE is retried (up to 30 times) from pg_isready on: on a
+// new volume the image's entrypoint runs initdb with a temporary server,
+// which pg_isready also reaches and which shuts down while the hook talks
+// to it. Failing at once made the kubelet kill the container on a new
+// Cluster's first start (FailedPostStartHook).
+//
 // The password never appears in a command line (ps) or in the SQL text the
 // server could log: psql reads it from the environment (\getenv, psql 15+)
 // and quotes it itself (:'pgop_password'), and the statement logging of the
@@ -1697,6 +1721,8 @@ func operatorPasswordSyncLifecycle() *corev1.Lifecycle {
 // shell quotes the password (printf is a shell builtin, so it never shows up
 // in ps) and feeds the statement through stdin. psql -X ignores ~/.psqlrc.
 const passwordSyncScript = `if [ -e "$PGDATA/standby.signal" ] || [ -e "$PGDATA/recovery.signal" ]; then exit 0; fi
+tries=0
+while :; do
 until pg_isready -q -U "$POSTGRES_USER" -d postgres 2>/dev/null; do sleep 1; done
 if [ "$(psql -X -U "$POSTGRES_USER" -d postgres -tAc 'SELECT pg_is_in_recovery()')" != f ]; then exit 0; fi
 case "$(psql -X -V)" in
@@ -1717,7 +1743,11 @@ SET log_min_error_statement = 'panic';
 ALTER ROLE :"pgop_user" WITH PASSWORD :'pgop_password';
 SQL
 	;;
-esac
+esac && exit 0
+tries=$((tries + 1))
+[ "$tries" -lt 30 ] || exit 1
+sleep 1
+done
 `
 
 // isStatefulSetReady reports whether the Cluster accepts connections: its

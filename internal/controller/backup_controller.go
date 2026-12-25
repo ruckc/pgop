@@ -288,7 +288,8 @@ echo "Uploaded to $DEST"
 					BackoffLimit:            &backoffLimit,
 					Template: corev1.PodTemplateSpec{
 						Spec: corev1.PodSpec{
-							RestartPolicy: corev1.RestartPolicyOnFailure,
+							AutomountServiceAccountToken: new(false),
+							RestartPolicy:                corev1.RestartPolicyOnFailure,
 							SecurityContext: &corev1.PodSecurityContext{
 								RunAsNonRoot: func() *bool { b := true; return &b }(),
 								SeccompProfile: &corev1.SeccompProfile{

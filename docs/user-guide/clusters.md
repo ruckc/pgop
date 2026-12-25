@@ -321,7 +321,11 @@ PostgreSQL pods run with:
   seccomp profile;
 - a **read-only root filesystem**. The Unix socket directory
   (`/var/run/postgresql`) and `/tmp` are `emptyDir` volumes, and the data
-  directory is on the data volume.
+  directory is on the data volume;
+- **no ServiceAccount token** (`automountServiceAccountToken: false`): nothing
+  in the pod talks to the Kubernetes API. The pods use the namespace's
+  `default` ServiceAccount. The backup and restore Jobs mount no token
+  either.
 
 New Clusters have no container that runs as root, so they run in a namespace
 that enforces the `restricted`

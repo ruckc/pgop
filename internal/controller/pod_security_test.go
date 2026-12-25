@@ -245,6 +245,154 @@ var _ = Describe("Cluster podSecurity and read-only root filesystem", func() {
 		Expect(sts.Generation).To(Equal(gen))
 	})
 
+	It("mounts no ServiceAccount token, also on a StatefulSet created before", func() {
+		r, nn := create("postgres:18", nil)
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		Expect(sts.Spec.Template.Spec.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
+
+		By("converging a StatefulSet without the field once")
+		sts.Spec.Template.Spec.AutomountServiceAccountToken = nil
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		Expect(sts.Spec.Template.Spec.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
+		gen := sts.Generation
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		Expect(sts.Generation).To(Equal(gen), "converged: no further rollout")
+	})
+
+	It("rolls an upgrade (token and password-sync hook) out to one existing Cluster at a time", func() {
+		r, first := create("postgres:18", nil)
+		_, second := create("postgres:18", nil)
+		dropToken := func(nn types.NamespacedName) {
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			sts.Spec.Template.Spec.AutomountServiceAccountToken = nil
+			sts.Spec.Template.Spec.Containers[0].Lifecycle.PostStart.Exec.Command = []string{"sh", "-c", "old-hook"}
+			Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		}
+		hook := func(nn types.NamespacedName) string {
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			return sts.Spec.Template.Spec.Containers[0].Lifecycle.PostStart.Exec.Command[2]
+		}
+		token := func(nn types.NamespacedName) *bool {
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			return sts.Spec.Template.Spec.AutomountServiceAccountToken
+		}
+		dropToken(first)
+		dropToken(second)
+
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: first})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(token(first)).To(HaveValue(BeFalse()))
+
+		By("waiting while the first one rolls out")
+		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: second})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(token(second)).To(BeNil())
+		Expect(hook(second)).To(Equal("old-hook"), "the whole upgrade waits, not only the token")
+		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(res.RequeueAfter).To(BeNumerically("<=", tokenRolloutRecheck))
+
+		By("going once the first one's pods are updated and ready")
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, first, sts)).To(Succeed())
+		sts.Status.ObservedGeneration = sts.Generation
+		sts.Status.Replicas, sts.Status.ReadyReplicas, sts.Status.UpdatedReplicas = 1, 1, 1
+		sts.Status.CurrentRevision, sts.Status.UpdateRevision = "r2", "r2"
+		Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: second})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(token(second)).To(HaveValue(BeFalse()))
+		Expect(hook(second)).To(Equal(passwordSyncScript))
+	})
+
+	It("makes the upgrade's changes in a parameters restart of a waiting Cluster", func() {
+		r, first := create("postgres:18", nil)
+		_, second := create("postgres:18", nil)
+		for _, nn := range []types.NamespacedName{first, second} {
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			sts.Spec.Template.Spec.AutomountServiceAccountToken = nil
+			sts.Spec.Template.Spec.Containers[0].Lifecycle.PostStart.Exec.Command = []string{"sh", "-c", "old-hook"}
+			Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: first})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: second})
+		Expect(err).NotTo(HaveOccurred())
+
+		c := &postgresv1alpha1.Cluster{}
+		Expect(k8sClient.Get(ctx, second, c)).To(Succeed())
+		Expect(r.restartForParameters(ctx, c, "new-config")).To(Succeed())
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, second, sts)).To(Succeed())
+		Expect(sts.Spec.Template.Spec.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
+		Expect(sts.Spec.Template.Spec.Containers[0].Lifecycle.PostStart.Exec.Command[2]).To(Equal(passwordSyncScript))
+		gen := sts.Generation
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: second})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, second, sts)).To(Succeed())
+		Expect(sts.Generation).To(Equal(gen), "no second rollout")
+	})
+
+	It("lets the token removal ride along, and moves on after a while or when the previous one is gone", func() {
+		r, first := create("postgres:18", nil)
+		_, second := create("postgres:18", nil)
+		_, third := create("postgres:18", nil)
+		clock := time.Now()
+		r.Now = func() time.Time { return clock }
+		token := func(nn types.NamespacedName) *bool {
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			return sts.Spec.Template.Spec.AutomountServiceAccountToken
+		}
+		for _, nn := range []types.NamespacedName{first, second, third} {
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			sts.Spec.Template.Spec.AutomountServiceAccountToken = nil
+			Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		}
+		reconcileOK := func(nn types.NamespacedName) {
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+		}
+		reconcileOK(first)
+		Expect(token(first)).To(HaveValue(BeFalse()))
+		reconcileOK(second)
+		Expect(token(second)).To(BeNil(), "waits: the first is not rolled out")
+
+		By("riding along with another template change without waiting")
+		c := &postgresv1alpha1.Cluster{}
+		Expect(k8sClient.Get(ctx, third, c)).To(Succeed())
+		c.Spec.Image = "postgres:18-trixie"
+		Expect(k8sClient.Update(ctx, c)).To(Succeed())
+		reconcileOK(third)
+		Expect(token(third)).To(HaveValue(BeFalse()))
+
+		By("moving on once the first has had tokenRolloutWait")
+		clock = clock.Add(tokenRolloutWait + time.Second)
+		reconcileOK(second)
+		Expect(token(second)).To(HaveValue(BeFalse()))
+
+		By("not waiting for a StatefulSet that is gone")
+		_, fourth := create("postgres:18", nil)
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, fourth, sts)).To(Succeed())
+		sts.Spec.Template.Spec.AutomountServiceAccountToken = nil
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		Expect(k8sClient.Get(ctx, second, sts)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, sts)).To(Succeed())
+		reconcileOK(fourth)
+		Expect(token(fourth)).To(HaveValue(BeFalse()))
+	})
+
 	It("refuses to remove podSecurity unless it is 999:999", func() {
 		_, nn := create("postgres:18", &postgresv1alpha1.PodSecuritySpec{RunAsUser: 70, RunAsGroup: 70})
 		c := &postgresv1alpha1.Cluster{}

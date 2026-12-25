@@ -554,6 +554,7 @@ func (r *ClusterReconciler) restartForParameters(ctx context.Context, cluster *p
 		sts.Spec.Template.Annotations = map[string]string{}
 	}
 	sts.Spec.Template.Annotations[AnnotationParametersRestart] = hash
+	applyUpgrade(&sts.Spec.Template.Spec)
 	if err := r.Patch(ctx, sts, client.MergeFrom(base)); err != nil {
 		return err
 	}

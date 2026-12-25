@@ -138,6 +138,7 @@ var _ = Describe("Restore Controller", func() {
 		By("Verifying the Job")
 		job := &batchv1.Job{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: restore.Status.JobName, Namespace: RestoreNamespace}, job)).To(Succeed())
+		Expect(job.Spec.Template.Spec.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
 		Expect(job.Spec.Template.Spec.InitContainers).To(HaveLen(1))
 		Expect(job.Spec.Template.Spec.InitContainers[0].Command[2]).To(ContainSubstring("aws s3 cp"))
 		Expect(job.Spec.Template.Spec.InitContainers[0].Command[2]).To(ContainSubstring("--endpoint-url https://minio.example.com"))

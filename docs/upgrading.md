@@ -125,7 +125,39 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
-## Unreleased: backup schedules as RFC 5545 rules
+## Unreleased: no ServiceAccount token in database pods
+
+- The password-sync `postStart` hook retries when PostgreSQL goes away while
+  it runs. On a new Cluster's first start it could catch the temporary
+  server the image runs during `initdb`, fail, and make the kubelet restart
+  the container once (event `FailedPostStartHook`).
+- PostgreSQL pods, and the backup and restore Jobs, no longer mount a
+  ServiceAccount token (`automountServiceAccountToken: false`). Nothing pgop
+  runs in them used it. **Check for sidecars injected into the namespace
+  that authenticate with the pod's default token**, for example the Vault
+  Agent injector with Kubernetes auth: they stop working after the
+  restart. IRSA and EKS Pod Identity inject their own token and keep
+  working.
+- **Every existing Cluster restarts once** after the upgrade, because its pod
+  template changes (both changes above, in one restart). Its database is unavailable while the primary's pod
+  restarts: typically a minute or two, longer if the volume has to move
+  to another node (detaching and attaching a block volume can take
+  several minutes) or PostgreSQL replays WAL. With replicas the
+  StatefulSet restarts the standbys first and the primary last; pgop does
+  not switch over first, so writes stop while the primary restarts.
+- The Clusters restart **one at a time**: the operator changes the next
+  Cluster's StatefulSet only once the previous one's pods are all updated
+  and ready (or after 15 minutes, so a Cluster whose pods never get ready
+  does not hold up the others). A Cluster whose StatefulSet changes for
+  another reason at the same time takes the change along without waiting.
+  If the operator restarts meanwhile, the next Cluster goes at once. With
+  many Clusters the whole upgrade takes about their number times one
+  rollout. A Cluster that restarts for a parameter or TLS change while it
+  waits gets both changes in that restart.
+
+See [Pod security](user-guide/clusters.md#pod-security).
+
+## v1.7.0: backup schedules as RFC 5545 rules
 
 - Backups take their schedules as RFC 5545 recurrences (`DTSTART;TZID=...` and
   `RRULE:...`) in the new fields `spec.scheduleRule`,
