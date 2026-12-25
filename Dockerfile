@@ -24,7 +24,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build ${GO_BUI
 # (sh, ls, base64) to flush and copy the coverage data, so it needs a shell.
 # Only used with --target e2e (make docker-build DOCKER_TARGET=e2e).
 # debian:trixie-slim
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS e2e
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS e2e
 WORKDIR /
 COPY --from=builder /workspace/manager .
 USER 65532:65532
