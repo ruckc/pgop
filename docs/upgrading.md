@@ -125,7 +125,31 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
-## Unreleased: no ServiceAccount token in database pods
+## Unreleased: image tags checked against the major version
+
+- **Existing Clusters do not restart**: the pod templates are unchanged (a
+  test compares them with v1.8.0's), and only the status gains a condition.
+- pgop now refuses an image whose tag names another PostgreSQL major version
+  than the data directory's: on a new Cluster, and on an existing one when the
+  tag's version changes (for example `pgvector/pgvector:pg18-trixie` to
+  `pg19-trixie` with `postgresMajorVersion: 18`). The StatefulSet is left as it
+  is and `Available` turns `False` until the spec is set back. Before, the pods
+  restarted on the new version, which refused to start on the data: the
+  database was down.
+- pgop reads the version from a `pgNN` part of any tag, and from the start of the
+  tag of `postgres`, `postgresql`, `postgis` and `pgop-postgres` images. Before,
+  only `postgres` and `pgop-postgres` images of new Clusters were checked. **A new
+  Cluster with an image such as `timescale/timescaledb:2.17.2-pg18` and no
+  `postgresMajorVersion` is now refused**: pgop read PostgreSQL 2 from it. Set
+  `postgresMajorVersion`.
+- A new condition, `ImageMatchesMajorVersion`, reports the check. A tag that
+  names no version (a digest, `latest`, a custom tag) gives `VersionUnknown`
+  with a Warning event, and the Cluster runs as before. A Cluster that already
+  runs a mismatching image gets `VersionMismatch` and is left as it is.
+- See [Moving to a new major version](user-guide/clusters.md#moving-to-a-new-major-version)
+  for the supported path (a new Cluster, dump and restore).
+
+## v1.8.0: no ServiceAccount token in database pods
 
 - The password-sync `postStart` hook retries when PostgreSQL goes away while
   it runs. On a new Cluster's first start it could catch the temporary

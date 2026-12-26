@@ -1029,7 +1029,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	sts := &appsv1.StatefulSet{}
 	err = r.Get(ctx, types.NamespacedName{Name: stsName, Namespace: cluster.Namespace}, sts)
 	if err == nil {
-		if err := checkDataDirectoryKept(sts, layout); err != nil {
+		if err := r.checkMajorVersionKept(cluster, sts, layout); err != nil {
 			return err
 		}
 		initContainers = keepDataLayoutCheck(sts, layout, initContainers)
@@ -1221,9 +1221,7 @@ func (r *ClusterReconciler) detectExistingVolume(ctx context.Context, cluster *p
 			Reason:             ReasonNewVolume,
 			Message:            fmt.Sprintf("StatefulSet created without a pre-existing data PVC; %s will be provisioned fresh", pvcName),
 		})
-		// Only for new data: a Cluster that already ran keeps what it ran
-		// with when its StatefulSet is recreated.
-		return false, checkMajorMatchesImage(cluster)
+		return false, r.checkImageMajor(cluster, "", true)
 	}
 
 	msg := fmt.Sprintf("Starting on pre-existing PersistentVolumeClaim %s; PostgreSQL will reuse its existing data", pvcName)
@@ -1238,7 +1236,9 @@ func (r *ClusterReconciler) detectExistingVolume(ctx context.Context, cluster *p
 	if r.Recorder != nil {
 		r.Recorder.Eventf(cluster, pvc, corev1.EventTypeWarning, ReasonPreExistingPVC, "CreateStatefulSet", "%s", msg)
 	}
-	return true, nil
+	// A Cluster that already ran keeps what it ran with when its
+	// StatefulSet is recreated on its volume: a mismatch is only reported.
+	return true, r.checkImageMajor(cluster, "", false)
 }
 
 // defaultPostgresID is the UID and GID of the postgres user in the official

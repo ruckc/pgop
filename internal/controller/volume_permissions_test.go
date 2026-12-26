@@ -257,7 +257,7 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 		})
 		r := &ClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
-		Expect(err).To(MatchError(ContainSubstring("postgresMajorVersion is 17 but image \"postgres:18\" is PostgreSQL 18")))
+		Expect(err).To(MatchError(ContainSubstring("image postgres:18 is PostgreSQL 18, but spec.postgresMajorVersion is 17")))
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), &appsv1.StatefulSet{})).NotTo(Succeed())
 	})
 
@@ -376,13 +376,14 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 		Expect(sts.Spec.Template.Spec.InitContainers).To(ConsistOf(HaveField("Name", volumePermissionsContainerName)))
 	})
 
-	DescribeTable("compares postgresMajorVersion only with images tagged by the PostgreSQL version",
+	DescribeTable("compares postgresMajorVersion of a new Cluster with the version its image tag names",
 		func(image string, refused bool) {
 			c := &postgresv1alpha1.Cluster{Spec: postgresv1alpha1.ClusterSpec{Image: image, PostgresMajorVersion: new(int32(17))}}
+			r := &ClusterReconciler{}
 			if refused {
-				Expect(checkMajorMatchesImage(c)).To(HaveOccurred())
+				Expect(r.checkImageMajor(c, "", true)).To(HaveOccurred())
 			} else {
-				Expect(checkMajorMatchesImage(c)).To(Succeed())
+				Expect(r.checkImageMajor(c, "", true)).To(Succeed())
 			}
 		},
 		Entry("official", "postgres:18", true),
@@ -391,9 +392,13 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 		Entry("registry with a port", "registry.local:5000/postgres:16", true),
 		Entry("pgop image", "ghcr.io/ruckc/pgop-postgres:18-2.60.1", true),
 		Entry("timescale", "timescale/timescaledb:2.17.2-pg17", false),
+		Entry("timescale, another version", "timescale/timescaledb:2.17.2-pg18", true),
 		Entry("citus", "citusdata/citus:13.0.3-pg17", false),
-		Entry("postgis", "postgis/postgis:16-3.4", false),
+		Entry("pgvector", "pgvector/pgvector:pg17-trixie", false),
+		Entry("pgvector, another version", "pgvector/pgvector:pg18-trixie", true),
+		Entry("postgis", "postgis/postgis:16-3.4", true),
 		Entry("digest only", "postgres@sha256:abc", false),
+		Entry("a tag without a version", "registry.example/team/db:stable", false),
 	)
 
 	// The API server's Pod Security admission judges the generated pods.

@@ -370,7 +370,21 @@ The layout of a Cluster never changes once its StatefulSet exists:
   (16 or 17 to 18 or later) is refused. pgop leaves the StatefulSet and its
   pods as they are, and does nothing else for the Cluster until the spec is set
   back (`Available` turns `False` with the reason). pgop does not upgrade major
-  versions.
+  versions: see [Moving to a new major version](#moving-to-a-new-major-version).
+- So is an image whose tag names another major version than the data directory's,
+  on a new Cluster and when only `spec.image` changes (for example
+  `pgvector/pgvector:pg18-trixie` to `pg19-trixie` with `postgresMajorVersion: 18`):
+  PostgreSQL would refuse to start on the data. The condition
+  `ImageMatchesMajorVersion` reports the check:
+  - `True` (`Matches`): the tag names the data directory's version.
+  - `False`, `VersionMismatch`: refused as above, or, for a Cluster that
+    already runs such an image (or is recreated on its volume), only reported.
+  - `False`, `VersionUnknown`: the tag names no version (a digest, `latest`,
+    a custom tag), so pgop cannot check it; the Cluster runs as usual.
+
+  pgop reads the version from a `pgNN` part of any tag (`pg18-trixie`,
+  `2.17.2-pg17`), or from the start of the tag of the images named `postgres`,
+  `postgresql`, `postgis` and `pgop-postgres`.
 
 ### Choosing the UID and GID
 
@@ -788,6 +802,41 @@ Cluster, the official `postgres:<major>` image (16, 17, 18) is replaced by
 pgop's Postgres+pgBackRest image `ghcr.io/ruckc/pgop-postgres:<major>-<pgbackrest>`;
 a custom image must contain pgBackRest itself (see
 [Backups → Images](backups.md#images)).
+
+## Moving to a new major version
+
+pgop does not run `pg_upgrade`, and refuses a spec that would start another
+major version on a Cluster's data (see [Pod security](#pod-security)). To move,
+for example from 18 to 19, copy the data to a new Cluster:
+
+1. Create a Cluster with the new image (and `postgresMajorVersion`, for tags that
+   need it), with the same `initdb`, `storage`, `podSecurity`, `parameters` and
+   `rolePolicy` as the old one. Check that your parameters still exist in the
+   new version.
+2. Create Roles and Databases for it: `clusterRef` can't change, so these are new
+   objects (the same `roleName` and `databaseName` are fine). A Database's
+   `owner` names a Role object, which must be on the same Cluster. Wait until they
+   are ready.
+3. Stop the application's writes, then copy each database (no restart of the old
+   Cluster):
+
+   ```sh
+   kubectl exec OLD-0 -c postgresql -- pg_dump -U pgop_operator -Fc -d DB > DB.dump
+   kubectl exec -i NEW-0 -c postgresql -- pg_restore -U pgop_operator -d DB --exit-on-error < DB.dump
+   kubectl exec NEW-0 -c postgresql -- vacuumdb -U pgop_operator -d DB --analyze-in-stages
+   ```
+
+   Restore as `pgop_operator`: an extension that is not trusted (pgvector) can't
+   be created with `--role` or by the database owner.
+4. Point the application at the new Roles' Secrets (new names, host and
+   passwords) and start it.
+
+The old Cluster and its volume stay as they were: until the application writes
+to the new Cluster, going back is pointing it at the old Secrets again. Delete
+the old Database, Role and Cluster objects (mind their deletion policies and
+`storage.retainPolicy`) once you are sure. You need room for a second volume
+and the dump. To rehearse, do the same with a throwaway Cluster and a dump of
+the live database.
 
 ## Connecting: Endpoint & TLS
 
