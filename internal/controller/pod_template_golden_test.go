@@ -37,7 +37,9 @@ import (
 // testdata/podtemplates. A change to a pod template restarts every Cluster it
 // applies to when pgop is installed: when a change is intended, regenerate
 // them with PGOP_UPDATE_GOLDEN=1 and say in docs/upgrading.md which Clusters
-// restart.
+// restart. The physical-backup case names pgop's Postgres+pgBackRest image,
+// whose tag carries the pgBackRest version: a pgBackRest update fails it on
+// purpose, as it restarts those Clusters.
 var _ = Describe("Pod templates of existing Clusters", Ordered, func() {
 	const dir = "testdata/podtemplates"
 	const namespace, cUTF8, pg18Trixie = metav1.NamespaceDefault, "C.UTF-8", "postgres:18-trixie"

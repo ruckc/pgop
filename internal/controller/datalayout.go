@@ -317,6 +317,13 @@ func imageTagMajor(image string) int {
 	return 0
 }
 
+// servedImage reports whether the StatefulSet's pod template has served:
+// every pod runs it (no rollout in progress) and at least one is ready.
+func servedImage(sts *appsv1.StatefulSet) bool {
+	return sts.Status.CurrentRevision != "" && sts.Status.CurrentRevision == sts.Status.UpdateRevision &&
+		sts.Status.ReadyReplicas > 0
+}
+
 // runningImage is the image of the StatefulSet's PostgreSQL container.
 func runningImage(sts *appsv1.StatefulSet) string {
 	for _, c := range sts.Spec.Template.Spec.Containers {
@@ -334,8 +341,10 @@ func runningImage(sts *appsv1.StatefulSet) string {
 // desired pod template (pgop's Postgres+pgBackRest image while physical
 // backups swap it in); running is the image of the StatefulSet's PostgreSQL
 // container ("" without one). The version of the data is the one running's
-// tag names, else spec.postgresMajorVersion or the leading digits of the tag
-// (resolvePostgresMajor).
+// tag names when that template has served (servedImage: a template that
+// crash-loops on the data says nothing about it, and setting spec.image back
+// must stay possible), else spec.postgresMajorVersion or the leading digits
+// of the tag (resolvePostgresMajor).
 //
 // PostgreSQL refuses to start on the data of another major version, so it
 // refuses:
@@ -348,7 +357,7 @@ func runningImage(sts *appsv1.StatefulSet) string {
 // not stop a Cluster that runs: a contradicting spec.postgresMajorVersion is
 // only reported, as is a tag that names no version (Unknown). It never changes
 // the pod template.
-func (r *ClusterReconciler) checkImageMajor(cluster *postgresv1alpha1.Cluster, image, running string, newData bool) error {
+func (r *ClusterReconciler) checkImageMajor(cluster *postgresv1alpha1.Cluster, image, running string, served, newData bool) error {
 	major, err := resolvePostgresMajor(cluster)
 	if err != nil {
 		return err
@@ -359,7 +368,7 @@ func (r *ClusterReconciler) checkImageMajor(cluster *postgresv1alpha1.Cluster, i
 	if !pinned {
 		dataFrom = fmt.Sprintf("pgop reads PostgreSQL %d from the start of the image tag, unless spec.postgresMajorVersion says otherwise", major)
 	}
-	if t := imageTagMajor(running); t != 0 {
+	if t := imageTagMajor(running); t != 0 && served {
 		data, dataFrom = t, "the StatefulSet runs "+running
 	}
 
@@ -407,9 +416,10 @@ func (r *ClusterReconciler) checkImageMajor(cluster *postgresv1alpha1.Cluster, i
 }
 
 // refuseKeepingPause returns refusal, a spec pgop refuses to apply to the
-// StatefulSet, after scaling it to 0 if a physical Restore waits for that:
-// the Restore can then go on (it puts the spec it restores in place).
-// Only spec.replicas changes, never the pod template.
+// StatefulSet, after scaling it to 0 if a physical Restore waits for that,
+// so the Restore can go on. The Restore does not change the spec: the
+// Cluster stays stopped after it until the spec is set back. Only
+// spec.replicas changes, never the pod template.
 func (r *ClusterReconciler) refuseKeepingPause(ctx context.Context, cluster *postgresv1alpha1.Cluster,
 	name types.NamespacedName, refusal error) error {
 	if !pausedForRestore(cluster) {

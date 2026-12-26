@@ -73,7 +73,7 @@ var _ = Describe("PostgreSQL major version of the image", func() {
 			if pod == "" {
 				pod = spec
 			}
-			err := (&ClusterReconciler{}).checkImageMajor(c, pod, running, newData)
+			err := (&ClusterReconciler{}).checkImageMajor(c, pod, running, running != "", newData)
 			if refused {
 				Expect(err).To(HaveOccurred())
 			} else {
@@ -121,6 +121,25 @@ var _ = Describe("PostgreSQL major version of the image", func() {
 			metav1.ConditionFalse, ReasonImageVersionMismatch, true),
 	)
 
+	DescribeTable("does not take the version of the data from a template that has not served",
+		func(spec string, pinned bool, running string, reason string, refused bool) {
+			c := &postgresv1alpha1.Cluster{Spec: postgresv1alpha1.ClusterSpec{Image: spec}}
+			if pinned {
+				c.Spec.PostgresMajorVersion = new(int32(18))
+			}
+			err := (&ClusterReconciler{}).checkImageMajor(c, spec, running, false, false)
+			if refused {
+				Expect(err).To(HaveOccurred())
+			} else {
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(meta.FindStatusCondition(c.Status.Conditions, ConditionTypeImageMatchesMajorVersion).Reason).To(Equal(reason))
+		},
+		Entry("set back while pg19 crash-loops on 18 data", pgvector18, true, pgvector19, ReasonImageVersionMatches, false),
+		Entry("set back while postgres:17 crash-loops on 16 data", "postgres:16", false, "postgres:17", ReasonImageVersionMatches, false),
+		Entry("changed to a third version", "pgvector/pgvector:pg20-trixie", true, pgvector19, ReasonImageChangeRefused, true),
+	)
+
 	Context("on Clusters", func() {
 		var r *ClusterReconciler
 
@@ -163,6 +182,16 @@ var _ = Describe("PostgreSQL major version of the image", func() {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 			return meta.FindStatusCondition(cluster.Status.Conditions, ConditionTypeImageMatchesMajorVersion)
 		}
+		// markServed records that the StatefulSet's template runs on every
+		// pod and is ready (no StatefulSet controller runs in envtest).
+		markServed := func(cluster *postgresv1alpha1.Cluster) {
+			GinkgoHelper()
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), sts)).To(Succeed())
+			sts.Status.Replicas, sts.Status.ReadyReplicas = 1, 1
+			sts.Status.CurrentRevision, sts.Status.UpdateRevision = "r1", "r1"
+			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
+		}
 		setImage := func(cluster *postgresv1alpha1.Cluster, image string) {
 			GinkgoHelper()
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
@@ -204,6 +233,7 @@ var _ = Describe("PostgreSQL major version of the image", func() {
 		It("refuses postgres:16 to postgres:17 without postgresMajorVersion (the data directory stays)", func() {
 			cluster := newUnpinnedCluster("postgres:16")
 			Expect(reconcileCluster(cluster)).To(Succeed())
+			markServed(cluster)
 			setImage(cluster, "postgres:17")
 			Expect(reconcileCluster(cluster)).To(MatchError(ContainSubstring("the StatefulSet runs postgres:16")))
 			sts := &appsv1.StatefulSet{}
@@ -215,6 +245,7 @@ var _ = Describe("PostgreSQL major version of the image", func() {
 		It("reports a refused data directory move in the condition too", func() {
 			cluster := newUnpinnedCluster("postgres:16")
 			Expect(reconcileCluster(cluster)).To(Succeed())
+			markServed(cluster)
 			setImage(cluster, DefaultPostgresImage)
 			Expect(reconcileCluster(cluster)).To(MatchError(ContainSubstring("would move it")))
 			Expect(condition(cluster).Reason).To(Equal(ReasonImageChangeRefused))
@@ -274,6 +305,14 @@ var _ = Describe("PostgreSQL major version of the image", func() {
 			Expect(condition(cluster).Reason).To(Equal(ReasonImageVersionMismatch))
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), sts)).To(Succeed())
 			Expect(sts.Generation).To(Equal(generation))
+
+			// Its pods crash-loop (the template never served): setting
+			// spec.image back is applied.
+			setImage(cluster, pgvector18)
+			Expect(reconcileCluster(cluster)).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), sts)).To(Succeed())
+			Expect(runningImage(sts)).To(Equal(pgvector18))
+			Expect(condition(cluster).Reason).To(Equal(ReasonImageVersionMatches))
 		})
 	})
 })

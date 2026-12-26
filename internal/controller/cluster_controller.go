@@ -1032,7 +1032,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		if err := checkDataDirectoryKept(sts, layout); err != nil {
 			// Report the image in the condition too (pgop refuses it
 			// anyway).
-			_ = r.checkImageMajor(cluster, effectiveImage(cluster), runningImage(sts), false)
+			_ = r.checkImageMajor(cluster, effectiveImage(cluster), runningImage(sts), servedImage(sts), false)
 			return r.refuseKeepingPause(ctx, cluster, client.ObjectKeyFromObject(sts), err)
 		}
 		initContainers = keepDataLayoutCheck(sts, layout, initContainers)
@@ -1224,7 +1224,7 @@ func (r *ClusterReconciler) detectExistingVolume(ctx context.Context, cluster *p
 			Reason:             ReasonNewVolume,
 			Message:            fmt.Sprintf("StatefulSet created without a pre-existing data PVC; %s will be provisioned fresh", pvcName),
 		})
-		return false, r.checkImageMajor(cluster, effectiveImage(cluster), "", true)
+		return false, r.checkImageMajor(cluster, effectiveImage(cluster), "", false, true)
 	}
 
 	msg := fmt.Sprintf("Starting on pre-existing PersistentVolumeClaim %s; PostgreSQL will reuse its existing data", pvcName)
@@ -1241,7 +1241,7 @@ func (r *ClusterReconciler) detectExistingVolume(ctx context.Context, cluster *p
 	}
 	// A Cluster that already ran keeps what it ran with when its
 	// StatefulSet is recreated on its volume: a mismatch is only reported.
-	return true, r.checkImageMajor(cluster, effectiveImage(cluster), "", false)
+	return true, r.checkImageMajor(cluster, effectiveImage(cluster), "", false, false)
 }
 
 // defaultPostgresID is the UID and GID of the postgres user in the official
@@ -1906,7 +1906,7 @@ func (r *ClusterReconciler) checkPodImage(ctx context.Context, cluster *postgres
 	if backup == nil && running != "" {
 		r.keepPgopImage(cluster, backupState, running, containers, initContainers)
 	}
-	if err := r.checkImageMajor(cluster, containers[0].Image, running, false); err != nil {
+	if err := r.checkImageMajor(cluster, containers[0].Image, running, servedImage(sts), false); err != nil {
 		cluster.Status.PgopImageSwappedFrom = swappedFrom
 		return r.refuseKeepingPause(ctx, cluster, client.ObjectKeyFromObject(sts), err)
 	}

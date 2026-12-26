@@ -137,8 +137,10 @@ Keep them if you use them, or delete them as well.
   Databases wait) until the spec is set back. Before, the pods restarted on
   the new version, which refused to start on the data: the database was down.
 - A pod image that does not change is never refused, so a Cluster that runs
-  keeps running. Physical backups, which run pgop's image of the data's
-  version whatever `spec.image` says, are not affected.
+  keeps running, and setting `spec.image` back on a Cluster whose pods
+  crash-loop is always applied. Physical backups run pgop's image of
+  `postgresMajorVersion` whatever `spec.image` says, so changing `spec.image`
+  alone does not change their pods.
 - pgop reads the version from a `pgNN` part of any tag, and from the start of the
   tag of `postgres`, `postgresql`, `postgis` and `pgop-postgres` images. Before,
   only `postgres` and `pgop-postgres` images of new Clusters were checked. **A new

@@ -376,9 +376,12 @@ The layout of a Cluster never changes once its StatefulSet exists:
   `pgvector/pgvector:pg18-trixie` to `pg19-trixie`, or `postgres:16` to
   `postgres:17`, which keeps the data directory). PostgreSQL would refuse to
   start on the data. The version of the data is the one the running image's
-  tag names, else `postgresMajorVersion`; the pod image is pgop's
-  Postgres+pgBackRest image of that version while
-  [physical backups](backups.md#images) swap it in. The condition
+  tag names, once its pods have run and become ready, else
+  `postgresMajorVersion` (or the start of the tag): setting `spec.image` back
+  on a Cluster whose pods crash-loop is always possible. While
+  [physical backups](backups.md#images) swap it in, the pod image is pgop's
+  Postgres+pgBackRest image of `postgresMajorVersion` (or of the version at
+  the start of the tag). The condition
   `ImageMatchesMajorVersion` reports the check:
   - `True`, `Matches`: the tag names the data's version.
   - `False`, `VersionMismatch`: a new Cluster refused as above; or, for a
@@ -387,7 +390,8 @@ The layout of a Cluster never changes once its StatefulSet exists:
     refuses a pod image that does not change.
   - `False`, `ImageChangeRefused`: the change is refused.
   - `Unknown`, `VersionUnknown`: the tag names no version (a digest, `latest`,
-    a custom tag), so pgop cannot check it; the Cluster runs as usual.
+    a custom tag), so pgop cannot check it, and does not refuse a change to
+    such an image; the Cluster runs as usual. A `pgNN` tag lets pgop check it.
 
   A Warning event goes with each new reason other than `Matches`. pgop reads
   the version from a `pgNN` part of any tag (`pg18-trixie`, `2.17.2-pg17`;
@@ -395,7 +399,9 @@ The layout of a Cluster never changes once its StatefulSet exists:
   `postgresql`, `postgis` and `pgop-postgres`.
 - While pgop refuses a spec, the Cluster is not ready (`status.ready` is
   false): its Roles and Databases wait, and pgop changes nothing else in the
-  StatefulSet, except that it still stops it for a physical Restore.
+  StatefulSet, except that it still stops it for a physical Restore. The
+  Restore does not change the spec, so the Cluster stays stopped after it
+  until the spec is set back.
 
 ### Choosing the UID and GID
 

@@ -381,9 +381,9 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 			c := &postgresv1alpha1.Cluster{Spec: postgresv1alpha1.ClusterSpec{Image: image, PostgresMajorVersion: new(int32(17))}}
 			r := &ClusterReconciler{}
 			if refused {
-				Expect(r.checkImageMajor(c, effectiveImage(c), "", true)).To(HaveOccurred())
+				Expect(r.checkImageMajor(c, effectiveImage(c), "", false, true)).To(HaveOccurred())
 			} else {
-				Expect(r.checkImageMajor(c, effectiveImage(c), "", true)).To(Succeed())
+				Expect(r.checkImageMajor(c, effectiveImage(c), "", false, true)).To(Succeed())
 			}
 		},
 		Entry("official", "postgres:18", true),
