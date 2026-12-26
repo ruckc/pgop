@@ -40,7 +40,7 @@ import (
 // restart.
 var _ = Describe("Pod templates of existing Clusters", Ordered, func() {
 	const dir = "testdata/podtemplates"
-	const namespace, cUTF8 = metav1.NamespaceDefault, "C.UTF-8"
+	const namespace, cUTF8, pg18Trixie = metav1.NamespaceDefault, "C.UTF-8", "postgres:18-trixie"
 
 	type goldenCase struct {
 		name string
@@ -48,11 +48,14 @@ var _ = Describe("Pod templates of existing Clusters", Ordered, func() {
 		// volume: the data volume exists already (a Cluster whose
 		// StatefulSet is recreated, or that ran before a check existed).
 		volume bool
+		// backup: a physical Backup names the Cluster (pgop's
+		// Postgres+pgBackRest image and the sidecar).
+		backup bool
 	}
 	builtin := &postgresv1alpha1.InitdbSpec{LocaleProvider: postgresv1alpha1.LocaleProviderBuiltin, Locale: cUTF8}
 	cases := []goldenCase{
 		{name: "default-image", spec: postgresv1alpha1.ClusterSpec{}},
-		{name: "official-18", spec: postgresv1alpha1.ClusterSpec{Image: "postgres:18-trixie", PostgresMajorVersion: new(int32(18))}},
+		{name: "official-18", spec: postgresv1alpha1.ClusterSpec{Image: pg18Trixie, PostgresMajorVersion: new(int32(18))}},
 		{name: "official-16", spec: postgresv1alpha1.ClusterSpec{Image: "postgres:16"}},
 		{name: "official-16-volume-root", spec: postgresv1alpha1.ClusterSpec{Image: "postgres:16"}, volume: true},
 		{name: "replicas", spec: postgresv1alpha1.ClusterSpec{Image: DefaultPostgresImage, Replicas: 2}},
@@ -67,6 +70,10 @@ var _ = Describe("Pod templates of existing Clusters", Ordered, func() {
 			volume: true},
 		{name: "pgvector-19-on-18", spec: postgresv1alpha1.ClusterSpec{Image: "pgvector/pgvector:pg19-trixie",
 			PostgresMajorVersion: new(int32(18))}, volume: true},
+		{name: "physical-backup", spec: postgresv1alpha1.ClusterSpec{Image: pg18Trixie}, backup: true},
+		{name: "pod-security-and-parameters", spec: postgresv1alpha1.ClusterSpec{Image: "postgres:17",
+			PodSecurity: &postgresv1alpha1.PodSecuritySpec{RunAsUser: 70, RunAsGroup: 70},
+			Parameters:  map[string]string{"work_mem": "8MB", "max_connections": "200"}}},
 	}
 
 	for _, tc := range cases {
@@ -99,6 +106,14 @@ var _ = Describe("Pod templates of existing Clusters", Ordered, func() {
 				_ = k8sClient.Delete(ctx, cluster)
 			})
 
+			if tc.backup {
+				backup := &postgresv1alpha1.Backup{
+					ObjectMeta: metav1.ObjectMeta{Name: name + "-backup", Namespace: namespace},
+					Spec:       physicalBackupSpec(name),
+				}
+				Expect(k8sClient.Create(ctx, backup)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) { _ = k8sClient.Delete(ctx, backup) })
+			}
 			r := &ClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
 			for range 2 {
 				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})

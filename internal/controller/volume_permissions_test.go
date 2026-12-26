@@ -257,7 +257,7 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 		})
 		r := &ClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
-		Expect(err).To(MatchError(ContainSubstring("image postgres:18 is PostgreSQL 18, but spec.postgresMajorVersion is 17")))
+		Expect(err).To(MatchError(ContainSubstring("Image postgres:18 is PostgreSQL 18, but the data directory would be laid out for PostgreSQL 17")))
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), &appsv1.StatefulSet{})).NotTo(Succeed())
 	})
 
@@ -381,9 +381,9 @@ var _ = Describe("Cluster volume-permissions init container", func() {
 			c := &postgresv1alpha1.Cluster{Spec: postgresv1alpha1.ClusterSpec{Image: image, PostgresMajorVersion: new(int32(17))}}
 			r := &ClusterReconciler{}
 			if refused {
-				Expect(r.checkImageMajor(c, "", true)).To(HaveOccurred())
+				Expect(r.checkImageMajor(c, effectiveImage(c), "", true)).To(HaveOccurred())
 			} else {
-				Expect(r.checkImageMajor(c, "", true)).To(Succeed())
+				Expect(r.checkImageMajor(c, effectiveImage(c), "", true)).To(Succeed())
 			}
 		},
 		Entry("official", "postgres:18", true),

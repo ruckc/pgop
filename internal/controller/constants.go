@@ -263,6 +263,7 @@ const (
 	ConditionTypeImageMatchesMajorVersion = "ImageMatchesMajorVersion"
 	ReasonImageVersionMatches             = "Matches"
 	ReasonImageVersionMismatch            = "VersionMismatch"
+	ReasonImageChangeRefused              = "ImageChangeRefused"
 	ReasonImageVersionUnknown             = "VersionUnknown"
 
 	// LabelRole is set by the operator on every PostgreSQL pod: primary or
