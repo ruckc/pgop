@@ -78,7 +78,7 @@ var _ = Describe("Pod templates of existing Clusters", Ordered, func() {
 			Parameters:  map[string]string{"work_mem": "8MB", "max_connections": "200"}}},
 		// Added after v1.9.2 with the fields it uses: pins their output.
 		{name: "image-pull", spec: postgresv1alpha1.ClusterSpec{Image: enzarbImage, PostgresMajorVersion: new(int32(18)),
-			ImagePullPolicy: corev1.PullAlways, ImagePullSecrets: enzarbPullSecrets}},
+			ImagePullPolicy: corev1.PullAlways, ImagePullSecrets: enzarbSpecSecrets}},
 	}
 
 	for _, tc := range cases {

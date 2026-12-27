@@ -156,7 +156,7 @@ var _ = Describe("Backup Controller", func() {
 
 	It("sets the Cluster's image pull settings on the backup pods", func() {
 		backup, cluster := newLogicalBackup(false)
-		cluster.Spec.ImagePullPolicy, cluster.Spec.ImagePullSecrets = corev1.PullAlways, enzarbPullSecrets
+		cluster.Spec.ImagePullPolicy, cluster.Spec.ImagePullSecrets = corev1.PullAlways, enzarbSpecSecrets
 		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
 		reconcileBackup(backup)
 

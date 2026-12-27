@@ -75,8 +75,9 @@ spec:
                   physical Backup names the Cluster), and of the backup and restore Job
                   containers that run spec.image or the Backup's pgBackRest image (not the
                   S3 tools). Unset, pgop leaves the policy to Kubernetes (Always for the
-                  tag "latest" or no tag, IfNotPresent otherwise). Setting, changing or
-                  removing it restarts the pods once.
+                  tag "latest" or no tag, IfNotPresent otherwise) and never changes a
+                  policy it did not set. Setting, changing or removing it restarts the
+                  pods once if that changes their policy.
                 enum:
                 - Always
                 - IfNotPresent
@@ -89,31 +90,27 @@ spec:
                   pgop writes for this Cluster: the StatefulSet and the backup and restore
                   CronJobs and Jobs. Pods that have none also get those of their
                   ServiceAccount when they are created, but checks on the templates
-                  themselves do not see those. Changing them restarts the pods once.
+                  themselves do not see those. The list is replaced as a whole (also by
+                  server-side apply). Unset, pgop never changes pull secrets it did not
+                  set. Setting, changing or removing them restarts the pods once.
                 items:
-                  description: |-
-                    LocalObjectReference contains enough information to let you locate the
-                    referenced object inside the same namespace.
+                  description: ImagePullSecret names a Secret in the Cluster's namespace
+                    used to pull images.
                   properties:
                     name:
-                      default: ""
-                      description: |-
-                        Name of the referent.
-                        This field is effectively required, but due to backwards compatibility is
-                        allowed to be empty. Instances of this type with an empty value here are
-                        almost certainly wrong.
-                        More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                      description: name is the name of the Secret.
+                      maxLength: 253
+                      minLength: 1
                       type: string
+                  required:
+                  - name
                   type: object
-                  x-kubernetes-map-type: atomic
                 maxItems: 16
                 type: array
-                x-kubernetes-list-map-keys:
-                - name
-                x-kubernetes-list-type: map
+                x-kubernetes-list-type: atomic
                 x-kubernetes-validations:
-                - message: imagePullSecrets entries need a name
-                  rule: self.all(s, has(s.name) && size(s.name) > 0)
+                - message: imagePullSecrets names must be unique
+                  rule: self.all(a, self.exists_one(b, b.name == a.name))
               initdb:
                 description: |-
                   initdb sets how the data directory is initialized: the locale provider

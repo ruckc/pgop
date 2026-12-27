@@ -133,8 +133,16 @@ Keep them if you use them, or delete them as well.
   [Private registries](user-guide/clusters.md#private-registries).
 - **Existing Clusters do not restart**: without the fields pgop writes the
   same pod templates as before (a test compares them with v1.8.0's), and it
-  never changes a pull policy it did not set itself. Setting either field on
-  a Cluster restarts its pods once, and so does removing it again.
+  never changes a pull policy or pull secrets it did not set itself (it
+  records what it set in the StatefulSet annotations
+  `pgop.ruck.io/image-pull-policy` and `pgop.ruck.io/image-pull-secrets`).
+  Setting either field on a Cluster restarts its pods once if that changes
+  them, and so does removing it again.
+- **Before downgrading to an earlier pgop, remove both fields** from your
+  Clusters and let them reconcile. An earlier pgop does not know them: it
+  rewrites the backup CronJobs without the pull secrets (which a registry
+  policy such as enzarb.io's then refuses) and leaves the StatefulSet as it
+  is.
 
 ## v1.9.2: a logical Restore only into a Database of its Cluster
 

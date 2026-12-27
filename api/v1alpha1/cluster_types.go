@@ -64,8 +64,9 @@ type ClusterSpec struct {
 	// physical Backup names the Cluster), and of the backup and restore Job
 	// containers that run spec.image or the Backup's pgBackRest image (not the
 	// S3 tools). Unset, pgop leaves the policy to Kubernetes (Always for the
-	// tag "latest" or no tag, IfNotPresent otherwise). Setting, changing or
-	// removing it restarts the pods once.
+	// tag "latest" or no tag, IfNotPresent otherwise) and never changes a
+	// policy it did not set. Setting, changing or removing it restarts the
+	// pods once if that changes their policy.
 	// +optional
 	// +kubebuilder:validation:Enum=Always;IfNotPresent;Never
 	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy,omitempty"`
@@ -75,13 +76,14 @@ type ClusterSpec struct {
 	// pgop writes for this Cluster: the StatefulSet and the backup and restore
 	// CronJobs and Jobs. Pods that have none also get those of their
 	// ServiceAccount when they are created, but checks on the templates
-	// themselves do not see those. Changing them restarts the pods once.
+	// themselves do not see those. The list is replaced as a whole (also by
+	// server-side apply). Unset, pgop never changes pull secrets it did not
+	// set. Setting, changing or removing them restarts the pods once.
 	// +optional
-	// +listType=map
-	// +listMapKey=name
+	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=16
-	// +kubebuilder:validation:XValidation:rule="self.all(s, has(s.name) && size(s.name) > 0)",message="imagePullSecrets entries need a name"
-	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+	// +kubebuilder:validation:XValidation:rule="self.all(a, self.exists_one(b, b.name == a.name))",message="imagePullSecrets names must be unique"
+	ImagePullSecrets []ImagePullSecret `json:"imagePullSecrets,omitempty"`
 
 	// postgresMajorVersion is the PostgreSQL major version of the image.
 	//

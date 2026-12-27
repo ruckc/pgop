@@ -36,7 +36,11 @@ import (
 
 const enzarbImage = "enzarb.io/eucyb/eucyb-postgres:18.1-trixie"
 
-var enzarbPullSecrets = []corev1.LocalObjectReference{{Name: "enzarb-registry"}}
+// enzarbSpecSecrets in a Cluster's spec give enzarbPullSecrets on its pods.
+var (
+	enzarbSpecSecrets = []postgresv1alpha1.ImagePullSecret{{Name: "enzarb-registry"}}
+	enzarbPullSecrets = []corev1.LocalObjectReference{{Name: "enzarb-registry"}}
+)
 
 var _ = Describe("Image pull settings", func() {
 	digest := "@sha256:" + strings.Repeat("0", 64)
@@ -56,11 +60,12 @@ var _ = Describe("Image pull settings", func() {
 		Entry("an upper-case tag LATEST", "postgres:LATEST", corev1.PullIfNotPresent),
 		Entry("an upper-case repository (cannot be parsed)", "Registry.example/Team/db", corev1.PullIfNotPresent),
 		Entry("an upper-case registry host", "Registry.example/team/db", corev1.PullAlways),
+		Entry("an upper-case first path component (not a host)", "Team/db", corev1.PullIfNotPresent),
 	)
 
 	It("sets the pull secrets on the pod, and the policy on the containers of the given images", func() {
 		cluster := &postgresv1alpha1.Cluster{Spec: postgresv1alpha1.ClusterSpec{Image: enzarbImage,
-			ImagePullPolicy: corev1.PullAlways, ImagePullSecrets: enzarbPullSecrets}}
+			ImagePullPolicy: corev1.PullAlways, ImagePullSecrets: enzarbSpecSecrets}}
 		spec := &corev1.PodSpec{
 			InitContainers: []corev1.Container{{Name: "check", Image: enzarbImage}, {Name: "s3", Image: awsCLIImage}},
 			Containers:     []corev1.Container{{Name: "pg", Image: enzarbImage}},
@@ -97,9 +102,9 @@ var _ = Describe("Image pull settings", func() {
 		},
 		Entry("an unknown policy", postgresv1alpha1.ClusterSpec{ImagePullPolicy: "Sometimes"}, "Unsupported value"),
 		Entry("a pull secret without a name",
-			postgresv1alpha1.ClusterSpec{ImagePullSecrets: []corev1.LocalObjectReference{{}}}, "need a name"),
+			postgresv1alpha1.ClusterSpec{ImagePullSecrets: []postgresv1alpha1.ImagePullSecret{{}}}, "at least 1 chars long"),
 		Entry("the same pull secret twice",
-			postgresv1alpha1.ClusterSpec{ImagePullSecrets: append(enzarbPullSecrets, enzarbPullSecrets...)}, "Duplicate value"),
+			postgresv1alpha1.ClusterSpec{ImagePullSecrets: append(enzarbSpecSecrets, enzarbSpecSecrets...)}, "must be unique"),
 	)
 
 	Context("on the StatefulSet", func() {
@@ -130,7 +135,7 @@ var _ = Describe("Image pull settings", func() {
 			}
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), sts)).To(Succeed())
 		}
-		updateCluster := func(ctx SpecContext, policy corev1.PullPolicy, secrets []corev1.LocalObjectReference) {
+		updateCluster := func(ctx SpecContext, policy corev1.PullPolicy, secrets []postgresv1alpha1.ImagePullSecret) {
 			GinkgoHelper()
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
 			cluster.Spec.ImagePullPolicy, cluster.Spec.ImagePullSecrets = policy, secrets
@@ -152,10 +157,11 @@ var _ = Describe("Image pull settings", func() {
 
 		It("applies them, and resets them when they are removed", func(ctx SpecContext) {
 			create(ctx, postgresv1alpha1.ClusterSpec{Image: enzarbImage, PostgresMajorVersion: new(int32(18)),
-				ImagePullPolicy: corev1.PullAlways, ImagePullSecrets: enzarbPullSecrets})
+				ImagePullPolicy: corev1.PullAlways, ImagePullSecrets: enzarbSpecSecrets})
 			reconcileTwice(ctx)
 			Expect(sts.Spec.Template.Spec.ImagePullSecrets).To(Equal(enzarbPullSecrets))
 			Expect(sts.Annotations).To(HaveKeyWithValue(AnnotationImagePullPolicy, "Always"))
+			Expect(sts.Annotations).To(HaveKey(AnnotationImagePullSecrets))
 			expectPolicy(corev1.PullAlways)
 			generation := sts.Generation
 
@@ -168,11 +174,12 @@ var _ = Describe("Image pull settings", func() {
 			reconcileTwice(ctx)
 			Expect(sts.Spec.Template.Spec.ImagePullSecrets).To(BeEmpty())
 			Expect(sts.Annotations).NotTo(HaveKey(AnnotationImagePullPolicy))
+			Expect(sts.Annotations).NotTo(HaveKey(AnnotationImagePullSecrets))
 			expectPolicy(corev1.PullIfNotPresent)
 			generation = sts.Generation
 
 			By("setting them on the existing StatefulSet")
-			updateCluster(ctx, corev1.PullAlways, enzarbPullSecrets)
+			updateCluster(ctx, corev1.PullAlways, enzarbSpecSecrets)
 			reconcileTwice(ctx)
 			Expect(sts.Generation).To(Equal(generation+1), "one template change")
 			Expect(sts.Spec.Template.Spec.ImagePullSecrets).To(Equal(enzarbPullSecrets))
@@ -196,9 +203,27 @@ var _ = Describe("Image pull settings", func() {
 			Expect(sts.Spec.Template.Spec.Containers[0].ImagePullPolicy).To(Equal(corev1.PullAlways))
 		})
 
+		It("leaves pull secrets pgop did not set alone while the field is unset", func(ctx SpecContext) {
+			create(ctx, postgresv1alpha1.ClusterSpec{Image: DefaultPostgresImage})
+			reconcileTwice(ctx)
+			foreign := []corev1.LocalObjectReference{{Name: "added-by-someone-else"}}
+			sts.Spec.Template.Spec.ImagePullSecrets = foreign
+			Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+			generation := sts.Generation
+
+			reconcileTwice(ctx)
+			Expect(sts.Generation).To(Equal(generation))
+			Expect(sts.Spec.Template.Spec.ImagePullSecrets).To(Equal(foreign))
+
+			By("replacing them once the field is set")
+			updateCluster(ctx, "", enzarbSpecSecrets)
+			reconcileTwice(ctx)
+			Expect(sts.Spec.Template.Spec.ImagePullSecrets).To(Equal(enzarbPullSecrets))
+		})
+
 		It("applies the policy to pgop's image and the pgBackRest sidecar while a physical Backup names the Cluster", func(ctx SpecContext) {
 			create(ctx, postgresv1alpha1.ClusterSpec{Image: DefaultPostgresImage,
-				ImagePullPolicy: corev1.PullAlways, ImagePullSecrets: enzarbPullSecrets})
+				ImagePullPolicy: corev1.PullAlways, ImagePullSecrets: enzarbSpecSecrets})
 			backup := &postgresv1alpha1.Backup{
 				ObjectMeta: metav1.ObjectMeta{Name: cluster.Name + "-backup", Namespace: metav1.NamespaceDefault},
 				Spec:       physicalBackupSpec(cluster.Name),

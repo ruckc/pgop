@@ -16,6 +16,14 @@ limitations under the License.
 
 package v1alpha1
 
+// ImagePullSecret names a Secret in the Cluster's namespace used to pull images.
+type ImagePullSecret struct {
+	// name is the name of the Secret.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+}
+
 // ClusterReference references a PostgreSQL Cluster resource in the same namespace
 type ClusterReference struct {
 	// name is the name of the Cluster resource in the same namespace

@@ -1065,7 +1065,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 			replicas = 0
 		}
 		if err := r.convergeStatefulSet(ctx, sts, metaChanged, replicas, labels, containers, initContainers,
-			volumes, postgresPodSecurityContext(cluster), cluster.Spec.ImagePullSecrets, cluster.Spec.ImagePullPolicy,
+			volumes, postgresPodSecurityContext(cluster), imagePullSecrets(cluster), cluster.Spec.ImagePullPolicy,
 			desiredPVCRetentionPolicy(cluster), tokenWaiting); err != nil {
 			return err
 		}
@@ -1102,9 +1102,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		dataOwnerAnnotation = dataOwnerUnknown
 	}
 	stsAnnotations := map[string]string{AnnotationDataOwner: dataOwnerAnnotation}
-	if p := cluster.Spec.ImagePullPolicy; p != "" {
-		stsAnnotations[AnnotationImagePullPolicy] = string(p)
-	}
+	recordImagePull(cluster, stsAnnotations)
 	if layout.NeedsVolumeFix() || migrateVolume {
 		initContainers = withVolumePermissions(initContainers, migrateVolume)
 	}
@@ -1142,7 +1140,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 					// Nothing in the pod talks to the Kubernetes API.
 					AutomountServiceAccountToken: new(false),
 					SecurityContext:              postgresPodSecurityContext(cluster),
-					ImagePullSecrets:             slices.Clone(cluster.Spec.ImagePullSecrets),
+					ImagePullSecrets:             imagePullSecrets(cluster),
 					InitContainers:               initContainers,
 					Containers:                   containers,
 					Volumes:                      volumes,
@@ -1572,11 +1570,9 @@ func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1
 		changed = true
 	}
 
-	// Semantic.DeepEqual treats nil and empty as equal: a Cluster without
-	// pull secrets never diffs here.
-	if !apiequality.Semantic.DeepEqual(sts.Spec.Template.Spec.ImagePullSecrets, pullSecrets) {
-		sts.Spec.Template.Spec.ImagePullSecrets = slices.Clone(pullSecrets)
-		changed = true
+	if template, annotations := convergeImagePullSecrets(sts, pullSecrets); template || annotations {
+		changed = changed || template
+		metaChanged = metaChanged || annotations
 	}
 
 	// The postgresql container (first) and the pgbackrest sidecar while
@@ -1616,7 +1612,7 @@ func convergeContainerList(cur *[]corev1.Container, desired []corev1.Container) 
 		return out
 	}
 	if !slices.Equal(names(*cur), names(desired)) {
-		*cur = desired
+		*cur = slices.Clone(desired)
 		return true
 	}
 	changed := false

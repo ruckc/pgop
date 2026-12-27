@@ -203,7 +203,7 @@ var _ = Describe("Restore Controller", func() {
 		newCluster(clusterName)
 		c := &postgresv1alpha1.Cluster{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: clusterName, Namespace: RestoreNamespace}, c)).To(Succeed())
-		c.Spec.ImagePullPolicy, c.Spec.ImagePullSecrets = corev1.PullAlways, enzarbPullSecrets
+		c.Spec.ImagePullPolicy, c.Spec.ImagePullSecrets = corev1.PullAlways, enzarbSpecSecrets
 		Expect(k8sClient.Update(ctx, c)).To(Succeed())
 		newDatabase("db-"+suffix, clusterName)
 

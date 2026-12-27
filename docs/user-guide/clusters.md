@@ -840,11 +840,13 @@ no tag, `IfNotPresent` otherwise) and never changes a policy it did not set.
 Removing the field resets the containers to that default.
 
 `imagePullSecrets` names Secrets of type `kubernetes.io/dockerconfigjson` in
-the Cluster's namespace, each once and with a name. pgop sets them on every pod template it writes for
+the Cluster's namespace, each once. The list is replaced as a whole, also
+by server-side apply. pgop sets them on every pod template it writes for
 the Cluster: the StatefulSet, and the backup and restore CronJobs and Jobs.
 A pod without pull secrets also gets its ServiceAccount's when it is
 created, but an admission policy that checks the StatefulSet or Job
-template does not see those.
+template does not see those. Unset, pgop leaves the pull secrets of the
+StatefulSet alone; removing the field clears the ones pgop set.
 
 Example: an image from enzarb.io in an enzarb environment, whose policy wants
 `imagePullPolicy: Always` on every enzarb.io container and exactly the pull
@@ -864,7 +866,9 @@ spec:
 ```
 
 Setting, changing or removing either field on an existing Cluster changes
-its pod template: the pods restart once. Left unset, they change nothing.
+its pod template if that changes its containers or pull secrets: the pods
+restart once. Left unset, they change nothing. Remove them before
+downgrading pgop (see [Upgrading](../upgrading.md)).
 
 ## Moving to a new major version
 

@@ -419,6 +419,11 @@ const (
 	// policy it did not set alone).
 	AnnotationImagePullPolicy = "pgop.ruck.io/image-pull-policy"
 
+	// AnnotationImagePullSecrets on the StatefulSet records that pgop set
+	// spec.imagePullSecrets on its pod template, so that removing the field
+	// clears them (and pgop leaves pull secrets it did not set alone).
+	AnnotationImagePullSecrets = "pgop.ruck.io/image-pull-secrets"
+
 	// AnnotationDataLayout on a data PVC records that the data directory is
 	// a subdirectory of the volume (status.dataLayout Subdirectory), so a
 	// Cluster recreated on a retained volume finds it.
