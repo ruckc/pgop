@@ -186,6 +186,12 @@ const (
 	// ReasonDuplicateDatabaseName: an older Database of the same Cluster
 	// resolves to the same PostgreSQL database name.
 	ReasonDuplicateDatabaseName = "DuplicateDatabaseName"
+	// ReasonOwnerOnOtherCluster: Database.spec.owner names a Role object of
+	// another Cluster.
+	ReasonOwnerOnOtherCluster = "OwnerOnOtherCluster"
+	// ReasonCredentialsSecretConflict: the Database's credentials Secret
+	// name is taken by a Secret the Database does not control.
+	ReasonCredentialsSecretConflict = "CredentialsSecretConflict"
 	// ReasonGranteeNotAllowed: Database.spec.grants or schemas[].grants names
 	// a grantee the policy does not allow (not managed by a Role of the
 	// Cluster nor listed in rolePolicy.allowedExistingRoles, a superuser, or
