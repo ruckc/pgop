@@ -377,7 +377,8 @@ spec:
   # is one of those.
   databaseName: string
 
-  # Name of the owning Role resource (same namespace). The database is owned
+  # metadata.name of the owning Role resource: a Role of the same Cluster and
+  # namespace (else reason OwnerOnOtherCluster). The database is owned
   # by that Role's effective PostgreSQL name.
   owner: string
 
@@ -532,7 +533,9 @@ database name, `DatabaseNotManaged` when the database exists but the Database ne
 created it (`status.databaseName`) nor may adopt it (the Cluster's
 `rolePolicy.adoptableDatabases`), `DatabaseNotConnectable` when
 the database does not allow connections, `DuplicateDatabaseName` when an older Database of
-the Cluster has the same PostgreSQL name, and `ReconcileError` for other failures, such as a grantee
+the Cluster has the same PostgreSQL name, `OwnerOnOtherCluster` when `owner` names a Role of another
+Cluster, `CredentialsSecretConflict` when a Secret the Database does not control has the name of its
+credentials Secret, and `ReconcileError` for other failures, such as a grantee
 role that does not exist yet.
 
 The `ObjectGrantsComplete` condition (only on Databases with object grants)

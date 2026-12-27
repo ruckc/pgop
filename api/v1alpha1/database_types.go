@@ -43,8 +43,8 @@ type DatabaseSpec struct {
 	// +kubebuilder:validation:XValidation:rule="!(self in ['postgres', 'template0', 'template1'])",message="databaseName must not be a reserved database name (postgres, template0, template1)"
 	DatabaseName string `json:"databaseName,omitempty"`
 
-	// owner is the name of the Role resource (in the same namespace) that owns
-	// this database. The database is owned by that Role's effective PostgreSQL
+	// owner is the name (metadata.name) of the Role resource that owns this
+	// database: a Role of the same Cluster, in the same namespace. The database is owned by that Role's effective PostgreSQL
 	// role name (its spec.roleName, or metadata.name when unset).
 	// If not specified, the operator superuser will be the owner.
 	// +optional

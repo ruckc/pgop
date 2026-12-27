@@ -641,6 +641,8 @@ be deleted in any order.
 | `MembershipNotAllowed` | Role | A membership the [membership policy](roles.md#membership-policy) refuses: a `pg_*` role not in `allowedPredefinedRoles`, a role no Role manages and not in `allowedExistingRoles`, a superuser |
 | `RoleNotManaged` / `DatabaseNotManaged` | Role / Database | The object exists but pgop did not create it: list it in `adoptableRoles` / `adoptableDatabases` |
 | `DuplicateRoleName` / `DuplicateDatabaseName` | Role / Database | Another resource already manages that PostgreSQL name |
+| `OwnerOnOtherCluster` | Database | `spec.owner` names a Role of another Cluster |
+| `CredentialsSecretConflict` | Database | A Secret the Database does not control has the name of its credentials Secret |
 | `PasswordSecretNotFound` / `PasswordSecretInvalid` | Role | The `passwordSecretRef` Secret or key is missing, or the value is not a plaintext password |
 | `SettingNotAllowed` | Role / Database | Not a `user`-context parameter, or a custom namespace the Cluster's `allowedSettingPrefixes` does not list |
 | `GranteeNotAllowed` | Database | A grantee (or a schema `owner`, never `PUBLIC`) that is not a role of the Cluster's Roles or in `allowedExistingRoles` |
