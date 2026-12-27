@@ -377,7 +377,8 @@ spec:
   # is one of those.
   databaseName: string
 
-  # Name of the owning Role resource (same namespace). The database is owned
+  # metadata.name of the owning Role resource: a Role of the same Cluster and
+  # namespace (else reason OwnerOnOtherCluster). The database is owned
   # by that Role's effective PostgreSQL name.
   owner: string
 

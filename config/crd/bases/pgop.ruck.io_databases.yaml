@@ -345,8 +345,8 @@ spec:
                 x-kubernetes-list-type: map
               owner:
                 description: |-
-                  owner is the name of the Role resource (in the same namespace) that owns
-                  this database. The database is owned by that Role's effective PostgreSQL
+                  owner is the name (metadata.name) of the Role resource that owns this
+                  database: a Role of the same Cluster, in the same namespace. The database is owned by that Role's effective PostgreSQL
                   role name (its spec.roleName, or metadata.name when unset).
                   If not specified, the operator superuser will be the owner.
                 type: string

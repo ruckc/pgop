@@ -77,7 +77,7 @@ spec:
 |-------|------|---------|-------------|
 | `clusterRef.name` | string | **required** | Name of the Cluster resource (same namespace) |
 | `databaseName` | string | `metadata.name` | Database name in PostgreSQL (see [PostgreSQL Database Name](#postgresql-database-name)) |
-| `owner` | string | - | Name of the **Role resource** that owns the database (operator superuser if unset) |
+| `owner` | string | - | Name (`metadata.name`) of the **Role resource** of the same Cluster that owns the database (operator superuser if unset); not its `roleName` |
 | `extensions` | []ExtensionSpec | - | Extensions to install |
 | `schemas` | []SchemaSpec | - | Schemas to create |
 | `grants` | []DatabaseGrantSpec | - | Database-level privileges (see [Database Grants](#database-grants)) |
@@ -250,8 +250,11 @@ spec:
   `metadata.name` is one of those must set `databaseName`; the operator never
   manages or drops these databases (reason `ReservedName`).
 - It is **immutable** after creation.
-- `owner` is always a **Role resource name**; the operator resolves it to that
-  Role's PostgreSQL name (`spec.roleName`, or its `metadata.name`). In contrast,
+- `owner` is always a **Role resource name** (`metadata.name`, not `roleName`);
+  the operator resolves it to that Role's PostgreSQL name (`spec.roleName`, or
+  its `metadata.name`). The Role must reference the same Cluster: a Role of
+  another Cluster is refused (reason `OwnerOnOtherCluster`), and a credentials
+  Secret the Database wrote for it is deleted. In contrast,
   `schemas[].owner` and `schemas[].grants[].role` are raw **PostgreSQL** role
   names.
 - Backups and restores of this Database target the `databaseName`.

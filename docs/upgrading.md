@@ -125,6 +125,17 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
+## Unreleased: a Database's owner must be a Role of its Cluster
+
+- A Database whose `spec.owner` names a Role of **another** Cluster is now
+  refused (`Ready` false, reason `OwnerOnOtherCluster`). Before, pgop accepted
+  it, made that Role's PostgreSQL name the owner, and copied **that Role's
+  password** into the Database's credentials Secret with this Cluster's host.
+  pgop now deletes such a Secret. Create a Role for the Database's Cluster and
+  name it in `spec.owner`; if a Secret like that existed, treat the other
+  Role's password as seen by whoever can read Secrets in the namespace.
+- Nothing restarts.
+
 ## Unreleased: no ServiceAccount token in database pods
 
 - The password-sync `postStart` hook retries when PostgreSQL goes away while
