@@ -253,8 +253,9 @@ spec:
 - `owner` is always a **Role resource name** (`metadata.name`, not `roleName`);
   the operator resolves it to that Role's PostgreSQL name (`spec.roleName`, or
   its `metadata.name`). The Role must reference the same Cluster: a Role of
-  another Cluster is refused (reason `OwnerOnOtherCluster`), and a credentials
-  Secret the Database wrote for it is deleted. In contrast,
+  another Cluster is refused (reason `OwnerOnOtherCluster`), and the credentials
+  Secrets the Database wrote for such a Role are deleted (also after `owner`
+  changed). A credentials Secret of an earlier owner of the same Cluster stays. In contrast,
   `schemas[].owner` and `schemas[].grants[].role` are raw **PostgreSQL** role
   names.
 - Backups and restores of this Database target the `databaseName`.

@@ -110,7 +110,7 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// and of two Databases of a Cluster that resolve to the same PostgreSQL
 	// name only the older one is reconciled.
 	pgName := database.PostgresName()
-	if err := r.checkDatabaseName(ctx, database, pgName); err != nil {
+	if err := r.checkSpec(ctx, database, pgName); err != nil {
 		return r.updateStatus(ctx, database, false, nil, err)
 	}
 
@@ -670,41 +670,106 @@ func (r *DatabaseReconciler) resolveOwnerRole(ctx context.Context, database *pos
 		}
 		return nil, fmt.Errorf("failed to get owner Role %q: %w", database.Spec.Owner, err)
 	}
-	if role.Spec.ClusterRef.Name != database.Spec.ClusterRef.Name {
-		// Not this Database's to use: nor is its password in a Secret
-		// written for it.
-		refusal := fmt.Errorf(
-			"owner Role %q is a Role of Cluster %q, not of this Database's Cluster %q: spec.owner names a Role object "+
-				"(its metadata.name) of the same Cluster; create a Role for Cluster %q and name it in spec.owner",
-			database.Spec.Owner, role.Spec.ClusterRef.Name, database.Spec.ClusterRef.Name, database.Spec.ClusterRef.Name)
-		if err := r.deleteOwnerSecret(ctx, database); err != nil {
-			refusal = errors.Join(refusal, err)
-		}
-		return nil, &conditionError{reason: ReasonOwnerOnOtherCluster, err: refusal}
-	}
 	if !role.Status.Ready {
 		return nil, fmt.Errorf("owner Role %q is not ready", database.Spec.Owner)
 	}
 	return role, nil
 }
 
-// deleteOwnerSecret deletes the credentials Secret this Database wrote for
-// its owner, when the owner is refused: pgop v1.8.0 and older wrote it for an
-// owner Role of another Cluster, with that Role's password.
-func (r *DatabaseReconciler) deleteOwnerSecret(ctx context.Context, database *postgresv1alpha1.Database) error {
-	secret := &corev1.Secret{}
-	err := r.Get(ctx, types.NamespacedName{Name: database.Name + "-" + database.Spec.Owner + "-credentials",
-		Namespace: database.Namespace}, secret)
-	if apierrors.IsNotFound(err) || (err == nil && !metav1.IsControlledBy(secret, database)) {
+// checkSpec runs the checks that need neither the Cluster nor a connection:
+// the database name (checkDatabaseName) and the owner's Cluster
+// (checkOwnerCluster). They run before the Cluster is fetched, so a Cluster
+// that is missing or not ready does not hold them up.
+func (r *DatabaseReconciler) checkSpec(ctx context.Context, database *postgresv1alpha1.Database, pgName string) error {
+	if err := r.checkDatabaseName(ctx, database, pgName); err != nil {
+		return err
+	}
+	return r.checkOwnerCluster(ctx, database)
+}
+
+// checkOwnerCluster refuses an owner Role of another Cluster (reason
+// OwnerOnOtherCluster): its PostgreSQL name is not a role of this Cluster,
+// and its password is not this Database's to hand out. First it deletes
+// the credentials Secrets this Database wrote for such Roles
+// (deleteForeignOwnerSecrets), also after spec.owner has changed.
+func (r *DatabaseReconciler) checkOwnerCluster(ctx context.Context, database *postgresv1alpha1.Database) error {
+	if err := r.deleteForeignOwnerSecrets(ctx, database); err != nil {
+		return err
+	}
+	if database.Spec.Owner == "" {
 		return nil
 	}
+	role := &postgresv1alpha1.Role{}
+	if err := r.Get(ctx, types.NamespacedName{Name: database.Spec.Owner, Namespace: database.Namespace}, role); err != nil {
+		// A missing owner is reported by resolveOwnerRole.
+		return client.IgnoreNotFound(err)
+	}
+	if role.Spec.ClusterRef.Name == database.Spec.ClusterRef.Name {
+		return nil
+	}
+	return &conditionError{reason: ReasonOwnerOnOtherCluster, err: fmt.Errorf(
+		"owner Role %q is a Role of Cluster %q, not of this Database's Cluster %q: spec.owner names a Role object "+
+			"(its metadata.name) of the same Cluster; create a Role for Cluster %q and name it in spec.owner",
+		database.Spec.Owner, role.Spec.ClusterRef.Name, database.Spec.ClusterRef.Name, database.Spec.ClusterRef.Name)}
+}
+
+// deleteForeignOwnerSecrets deletes the credentials Secrets
+// (<database>-<role>-credentials) this Database controls whose Role is a Role
+// of another Cluster: pgop v1.8.0 and older wrote them with that Role's
+// password. Secrets of a Role of this Cluster (an earlier owner) stay.
+// A status from before status.clusterUID that counts the database as
+// created through such a Secret (databaseRecorded) is given its Cluster's
+// UID first, so pgop keeps track of the database.
+func (r *DatabaseReconciler) deleteForeignOwnerSecrets(ctx context.Context, database *postgresv1alpha1.Database) error {
+	secrets := &corev1.SecretList{}
+	if err := r.List(ctx, secrets, client.InNamespace(database.Namespace)); err != nil {
+		return fmt.Errorf("failed to list Secrets: %w", err)
+	}
+	prefix := database.Name + "-"
+	for i := range secrets.Items {
+		secret := &secrets.Items[i]
+		roleName, ok := strings.CutSuffix(strings.TrimPrefix(secret.Name, prefix), "-credentials")
+		if !ok || !strings.HasPrefix(secret.Name, prefix) || roleName == "" || !metav1.IsControlledBy(secret, database) {
+			continue
+		}
+		role := &postgresv1alpha1.Role{}
+		if err := r.Get(ctx, types.NamespacedName{Name: roleName, Namespace: database.Namespace}, role); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if role.Spec.ClusterRef.Name == database.Spec.ClusterRef.Name {
+			continue
+		}
+		if err := r.keepLegacyRecord(ctx, database, secret); err != nil {
+			return err
+		}
+		if err := r.Delete(ctx, secret, client.Preconditions{UID: &secret.UID}); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		logf.FromContext(ctx).Info("Deleted the credentials Secret of an owner Role of another Cluster",
+			"secret", secret.Name, "role", roleName, "roleCluster", role.Spec.ClusterRef.Name)
+	}
+	return nil
+}
+
+// keepLegacyRecord sets status.clusterUID when the status predates it and
+// counts the database as created because of secret (see databaseRecorded),
+// which is about to be deleted. The status is saved with the reconcile.
+func (r *DatabaseReconciler) keepLegacyRecord(ctx context.Context, database *postgresv1alpha1.Database, secret *corev1.Secret) error {
+	if database.Status.ClusterUID != "" || database.Status.DatabaseName == "" ||
+		secret.Name != database.Name+"-"+database.Spec.Owner+"-credentials" {
+		return nil
+	}
+	cluster, err := r.getCluster(ctx, database)
 	if err != nil {
+		// Without the Cluster pgop cannot tell; the Secret stays until it can.
 		return err
 	}
-	if err := r.Delete(ctx, secret, client.Preconditions{UID: &secret.UID}); err != nil && !apierrors.IsNotFound(err) {
-		return err
+	if string(secret.Data[SecretKeyHost]) == clusterHost(cluster) {
+		database.Status.ClusterUID = string(cluster.UID)
 	}
-	logf.FromContext(ctx).Info("Deleted the credentials Secret of an owner Role of another Cluster", "secret", secret.Name)
 	return nil
 }
 
@@ -759,6 +824,11 @@ func (r *DatabaseReconciler) reconcileCredentialsSecret(ctx context.Context, dat
 	}
 	if err != nil {
 		return fmt.Errorf("failed to get credentials secret: %w", err)
+	}
+	if !metav1.IsControlledBy(existing, database) {
+		return &conditionError{reason: ReasonCredentialsSecretConflict, err: fmt.Errorf(
+			"the Secret %s exists and is not this Database's (no controller reference to it); pgop does not overwrite "+
+				"it with the owner's credentials. Rename or delete that Secret, or name the Database differently", secretName)}
 	}
 
 	// The Secret is fully derived, so its data is replaced wholesale; this

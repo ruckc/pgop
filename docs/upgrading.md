@@ -131,10 +131,22 @@ Keep them if you use them, or delete them as well.
   refused (`Ready` false, reason `OwnerOnOtherCluster`). Before, pgop accepted
   it, made that Role's PostgreSQL name the owner, and copied **that Role's
   password** into the Database's credentials Secret with this Cluster's host.
-  pgop now deletes such a Secret. Create a Role for the Database's Cluster and
-  name it in `spec.owner`; if a Secret like that existed, treat the other
-  Role's password as seen by whoever can read Secrets in the namespace.
-- Nothing restarts.
+  Create a Role for the Database's Cluster and name it in `spec.owner`.
+- pgop now deletes the credentials Secrets a Database wrote for a Role of
+  another Cluster, also when `spec.owner` has since changed. Pods that read
+  such a Secret (`secretKeyRef`, `envFrom`, a volume) can't start again until
+  they use the right Secret. To find them before upgrading, list Secrets
+  named `<database>-<role>-credentials` whose controller is a Database and
+  whose Role is on another Cluster than that Database.
+- If such a Secret existed, everyone who could read Secrets in the namespace
+  could read the other Role's password: rotate it, for example with
+  `kubectl annotate role <role> pgop.ruck.io/rotate-password="$(date +%s)" --overwrite`
+  (see [Password rotation](user-guide/roles.md#password-rotation)), or by changing its `passwordSecretRef`.
+- A Database no longer overwrites a Secret with the name of its credentials
+  Secret that it does not control (for example a Role's Secret
+  `<cluster>-<role>-credentials` when the Database is named like the Cluster):
+  it reports `CredentialsSecretConflict` instead.
+- No pod template changes: nothing restarts on install.
 
 ## Unreleased: no ServiceAccount token in database pods
 

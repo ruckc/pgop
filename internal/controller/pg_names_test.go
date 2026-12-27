@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,6 +39,10 @@ import (
 )
 
 const testPGDatabaseName = "rs_app_db"
+
+// leakedPassword is the password of a Role of another Cluster in a Secret a
+// Database wrote for it.
+const leakedPassword = "live-password"
 
 func reconcileRequest(obj client.Object) reconcile.Request {
 	return reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
@@ -295,7 +301,7 @@ var _ = Describe("PostgreSQL name overrides", func() {
 			// What pgop v1.8.0 wrote: the other Cluster's Role's password.
 			leaked := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Name: db.Name + "-" + role.Name + "-credentials", Namespace: ns},
-				StringData: map[string]string{SecretKeyUsername: "live_app", SecretKeyPassword: "live-password"},
+				StringData: map[string]string{SecretKeyUsername: "live_app", SecretKeyPassword: leakedPassword},
 			}
 			Expect(controllerutil.SetControllerReference(db, leaked, k8sClient.Scheme())).To(Succeed())
 			Expect(k8sClient.Create(ctx, leaked)).To(Succeed())
@@ -317,7 +323,10 @@ var _ = Describe("PostgreSQL name overrides", func() {
 
 		It("keeps a Secret of that name that the Database does not control", func() {
 			role := newRole("live2-"+suffix, "live_app")
+			Expect(k8sClient.Create(ctx, role)).To(Succeed())
+			cleanup(role)
 			db := newDatabase("db2-"+suffix, testPGDatabaseName, role.Name)
+			db.Spec.ClusterRef.Name = "other-" + suffix
 			Expect(k8sClient.Create(ctx, db)).To(Succeed())
 			cleanup(db)
 			other := &corev1.Secret{
@@ -326,8 +335,121 @@ var _ = Describe("PostgreSQL name overrides", func() {
 			}
 			Expect(k8sClient.Create(ctx, other)).To(Succeed())
 			cleanup(other)
-			Expect(r().deleteOwnerSecret(ctx, db)).To(Succeed())
+			Expect(r().deleteForeignOwnerSecrets(ctx, db)).To(Succeed())
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(other), &corev1.Secret{})).To(Succeed())
+		})
+
+		// controlledSecret creates a credentials Secret controlled by db, as
+		// pgop wrote it for role.
+		controlledSecret := func(db *postgresv1alpha1.Database, role string, data map[string]string) *corev1.Secret {
+			GinkgoHelper()
+			s := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: db.Name + "-" + role + "-credentials", Namespace: ns},
+				StringData: data,
+			}
+			Expect(controllerutil.SetControllerReference(db, s, k8sClient.Scheme())).To(Succeed())
+			Expect(k8sClient.Create(ctx, s)).To(Succeed())
+			cleanup(s)
+			return s
+		}
+		gone := func(s *corev1.Secret) bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(s), &corev1.Secret{}))
+		}
+
+		It("refuses it while the Database's Cluster does not exist, and still deletes the Secret", func() {
+			role := newRole("live3-"+suffix, "live_app")
+			role.Spec.ClusterRef.Name = "live-cluster-" + suffix
+			Expect(k8sClient.Create(ctx, role)).To(Succeed())
+			cleanup(role)
+			db := newDatabase("db3-"+suffix, testPGDatabaseName, role.Name)
+			db.Spec.ClusterRef.Name = "gone-" + suffix
+			Expect(k8sClient.Create(ctx, db)).To(Succeed())
+			cleanup(db)
+			leaked := controlledSecret(db, role.Name, map[string]string{SecretKeyPassword: leakedPassword})
+
+			_, err := r().Reconcile(ctx, reconcileRequest(db))
+			Expect(err).NotTo(HaveOccurred())
+			got := &postgresv1alpha1.Database{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(db), got)).To(Succeed())
+			Expect(meta.FindStatusCondition(got.Status.Conditions, ConditionTypeAvailable)).To(HaveField("Reason", ReasonOwnerOnOtherCluster))
+			Expect(gone(leaked)).To(BeTrue())
+		})
+
+		It("deletes the Secret of an earlier owner of another Cluster, and keeps one of this Cluster", func() {
+			dbCluster := "db-cluster-" + suffix
+			foreign := newRole("foreign-"+suffix, "live_app")
+			foreign.Spec.ClusterRef.Name = "live-cluster-" + suffix
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+			cleanup(foreign)
+			earlier := newRole("earlier-"+suffix, "earlier_app")
+			earlier.Spec.ClusterRef.Name = dbCluster
+			Expect(k8sClient.Create(ctx, earlier)).To(Succeed())
+			cleanup(earlier)
+			current := newRole("current-"+suffix, "current_app")
+			current.Spec.ClusterRef.Name = dbCluster
+			Expect(k8sClient.Create(ctx, current)).To(Succeed())
+			cleanup(current)
+			db := newDatabase("db4-"+suffix, testPGDatabaseName, current.Name)
+			db.Spec.ClusterRef.Name = dbCluster
+			Expect(k8sClient.Create(ctx, db)).To(Succeed())
+			cleanup(db)
+			leaked := controlledSecret(db, foreign.Name, map[string]string{SecretKeyPassword: leakedPassword})
+			kept := controlledSecret(db, earlier.Name, map[string]string{SecretKeyPassword: "earlier-password"})
+
+			Expect(r().checkOwnerCluster(ctx, db)).To(Succeed())
+			Expect(gone(leaked)).To(BeTrue())
+			Expect(gone(kept)).To(BeFalse())
+		})
+
+		It("keeps track of a database recorded before status.clusterUID through the deleted Secret", func() {
+			cluster := newCluster("legacy-" + suffix)
+			role := newRole("live5-"+suffix, "live_app")
+			role.Spec.ClusterRef.Name = "live-cluster-" + suffix
+			Expect(k8sClient.Create(ctx, role)).To(Succeed())
+			cleanup(role)
+			db := newDatabase("db5-"+suffix, testPGDatabaseName, role.Name)
+			db.Spec.ClusterRef.Name = cluster.Name
+			Expect(k8sClient.Create(ctx, db)).To(Succeed())
+			cleanup(db)
+			db.Status.DatabaseName = testPGDatabaseName
+			leaked := controlledSecret(db, role.Name, map[string]string{SecretKeyPassword: leakedPassword,
+				SecretKeyHost: clusterHost(cluster)})
+
+			Expect(r().checkOwnerCluster(ctx, db)).To(MatchError(ContainSubstring("is a Role of Cluster")))
+			Expect(gone(leaked)).To(BeTrue())
+			Expect(db.Status.ClusterUID).To(Equal(string(cluster.UID)))
+		})
+
+		It("does not overwrite a credentials Secret it does not control", func() {
+			cluster := newCluster("conflict-" + suffix)
+			owner := newRole("owner6-"+suffix, "owner6")
+			owner.Spec.ClusterRef.Name = cluster.Name
+			Expect(k8sClient.Create(ctx, owner)).To(Succeed())
+			cleanup(owner)
+			roleSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: cluster.Name + "-" + owner.Name + "-credentials", Namespace: ns},
+				StringData: map[string]string{SecretKeyUsername: "owner6", SecretKeyPassword: "s3cret"},
+			}
+			Expect(k8sClient.Create(ctx, roleSecret)).To(Succeed())
+			cleanup(roleSecret)
+			db := newDatabase("db6-"+suffix, testPGDatabaseName, owner.Name)
+			db.Spec.ClusterRef.Name = cluster.Name
+			Expect(k8sClient.Create(ctx, db)).To(Succeed())
+			cleanup(db)
+			theirs := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: db.Name + "-" + owner.Name + "-credentials", Namespace: ns},
+				StringData: map[string]string{SecretKeyPassword: "theirs"},
+			}
+			Expect(k8sClient.Create(ctx, theirs)).To(Succeed())
+			cleanup(theirs)
+
+			err := r().reconcileCredentialsSecret(ctx, db, owner, cluster)
+			var ce *conditionError
+			Expect(errors.As(err, &ce)).To(BeTrue())
+			Expect(ce.reason).To(Equal(ReasonCredentialsSecretConflict))
+			got := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(theirs), got)).To(Succeed())
+			Expect(string(got.Data[SecretKeyPassword])).To(Equal("theirs"))
 		})
 
 		It("maps an owner Role to the Databases that reference it", func() {
