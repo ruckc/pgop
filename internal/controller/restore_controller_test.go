@@ -263,22 +263,61 @@ var _ = Describe("Restore Controller", func() {
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	})
 
-	It("should fail a logical restore into a Database that does not manage its database, and stay failed", func() {
+	It("should wait for a Database that has not created its database yet, then restore", func() {
 		clusterName := "cluster-" + suffix
 		newCluster(clusterName)
-		// A Database pgop refused (DatabaseNotManaged, a duplicate name):
-		// nothing recorded.
 		db := newUnmanagedDatabase("db-"+suffix, clusterName)
 
 		restore := logicalRestore(clusterName, db.Name)
-		expectFailedWithoutJob(restore, "does not manage PostgreSQL database")
+		Expect(restore.Status.Phase).To(Equal(postgresv1alpha1.RestorePhasePending))
+		Expect(meta.FindStatusCondition(restore.Status.Conditions, ConditionTypeAvailable).Message).To(ContainSubstring("has not created"))
+		err := k8sClient.Get(ctx, types.NamespacedName{Name: restore.Name + "-restore", Namespace: RestoreNamespace}, &batchv1.Job{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		markManaged(db, clusterName)
+		res, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(restore)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(restore), restore)).To(Succeed())
+		Expect(restore.Status.Phase).To(Equal(postgresv1alpha1.RestorePhaseRunning))
+	})
+
+	It("should follow its own Job when the status write after creating it failed", func() {
+		clusterName := "cluster-" + suffix
+		newCluster(clusterName)
+		newDatabase("db-"+suffix, clusterName)
+		restore := logicalRestore(clusterName, "db-"+suffix)
+		Expect(restore.Status.JobName).NotTo(BeEmpty())
+		// As if the status write had been lost.
+		restore.Status = postgresv1alpha1.RestoreStatus{}
+		Expect(k8sClient.Status().Update(ctx, restore)).To(Succeed())
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(restore)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(restore), restore)).To(Succeed())
+		Expect(restore.Status.JobName).To(Equal(restore.Name + "-restore"))
+		Expect(restore.Status.Phase).To(Equal(postgresv1alpha1.RestorePhaseRunning))
+	})
+
+	It("should fail once the wait is over, and stay failed", func() {
+		saved := restoreWaitTimeout
+		restoreWaitTimeout = 0
+		DeferCleanup(func() { restoreWaitTimeout = saved })
+		clusterName := "cluster-" + suffix
+		newCluster(clusterName)
+		// A Database pgop refused (DatabaseNotManaged, a duplicate name)
+		// never records a database.
+		db := newUnmanagedDatabase("db-"+suffix, clusterName)
+
+		restore := logicalRestore(clusterName, db.Name)
+		expectFailedWithoutJob(restore, "has not created")
 
 		By("not building the Job later, once the Database manages its database")
 		markManaged(db, clusterName)
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(restore)})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(restore), restore)).To(Succeed())
-		expectFailedWithoutJob(restore, "does not manage PostgreSQL database")
+		expectFailedWithoutJob(restore, "has not created")
 	})
 
 	It("should fail a logical restore into a Database recorded on an earlier Cluster of the same name", func() {

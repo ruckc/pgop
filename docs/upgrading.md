@@ -131,15 +131,19 @@ Keep them if you use them, or delete them as well.
   its `clusterRef` now fails without starting a Job. Before, it ran
   `pg_restore --clean` against the database **of that name on `clusterRef`**,
   replacing it, whichever Cluster the Database belonged to.
-- The same goes for a Database that does not manage its PostgreSQL database
-  on `clusterRef`: one pgop refused (`DatabaseNotManaged`, a duplicate
-  `databaseName`), one recorded on an earlier Cluster of the same name, or
-  one being deleted. A Database upgraded from an older pgop qualifies once it
-  has been reconciled by this version.
-- A logical Restore that fails before its Job is created now stays failed.
+- It also needs a Database that manages its PostgreSQL database on
+  `clusterRef`. One recorded on an earlier Cluster of the same name, or being
+  deleted, fails at once. One that has not recorded its database yet (created
+  with the Restore, or upgraded from an older pgop and not reconciled since)
+  is waited for, as are a BackupRun still running and referenced objects not
+  found yet: the Restore stays `Pending` for up to 15 minutes from its
+  creation, then fails. A Database pgop refuses (`DatabaseNotManaged`, a
+  duplicate `databaseName`) never qualifies.
+- A logical Restore that failed before its Job was created now stays failed.
   Before, any later reconcile (a resync, an operator restart) built the Job
   again, so an old Restore could run `pg_restore --clean` long after, once
-  what stopped it had changed. To retry, create a new Restore.
+  what stopped it had changed. To retry, create a new Restore. An API error
+  no longer fails a Restore; it is retried.
 - A Role or Database that creates its PostgreSQL role or database now saves
   that record in its status right away. Before, a failed status write at the
   end of that first reconcile left the new object unrecorded, and every later
