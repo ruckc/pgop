@@ -198,6 +198,25 @@ var _ = Describe("Restore Controller", func() {
 		expectJobTLS(job.Spec.Template.Spec, job.Spec.Template.Spec.Containers[0], clusterName+"-credentials")
 	})
 
+	It("should set the Cluster's image pull settings on the logical restore Job", func() {
+		clusterName := "cluster-" + suffix
+		newCluster(clusterName)
+		c := &postgresv1alpha1.Cluster{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: clusterName, Namespace: RestoreNamespace}, c)).To(Succeed())
+		c.Spec.ImagePullPolicy, c.Spec.ImagePullSecrets = corev1.PullAlways, enzarbPullSecrets
+		Expect(k8sClient.Update(ctx, c)).To(Succeed())
+		newDatabase("db-"+suffix, clusterName)
+
+		restore := logicalRestore(clusterName, "db-"+suffix)
+		job := &batchv1.Job{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: restore.Status.JobName, Namespace: RestoreNamespace}, job)).To(Succeed())
+		pod := job.Spec.Template.Spec
+		Expect(pod.ImagePullSecrets).To(Equal(enzarbPullSecrets))
+		Expect(pod.Containers[0].Image).To(Equal(DefaultPostgresImage))
+		Expect(pod.Containers[0].ImagePullPolicy).To(Equal(corev1.PullAlways))
+		Expect(pod.InitContainers[0].ImagePullPolicy).NotTo(Equal(corev1.PullAlways), "the S3 download is another image")
+	})
+
 	It("should restore into the Database's effective PostgreSQL name", func() {
 		runName := newBackupRun(suffix)
 		clusterName := "cluster-" + suffix

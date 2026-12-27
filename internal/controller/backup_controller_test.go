@@ -154,6 +154,20 @@ var _ = Describe("Backup Controller", func() {
 		})
 	}
 
+	It("sets the Cluster's image pull settings on the backup pods", func() {
+		backup, cluster := newLogicalBackup(false)
+		cluster.Spec.ImagePullPolicy, cluster.Spec.ImagePullSecrets = corev1.PullAlways, enzarbPullSecrets
+		Expect(k8sClient.Update(ctx, cluster)).To(Succeed())
+		reconcileBackup(backup)
+
+		pod := getCronJob(backup.Name + "-data").Spec.JobTemplate.Spec.Template.Spec
+		Expect(pod.ImagePullSecrets).To(Equal(enzarbPullSecrets))
+		Expect(pod.InitContainers[0].Image).To(Equal(DefaultPostgresImage))
+		Expect(pod.InitContainers[0].ImagePullPolicy).To(Equal(corev1.PullAlways))
+		Expect(pod.Containers[0].Image).To(Equal(awsCLIImage))
+		Expect(pod.Containers[0].ImagePullPolicy).NotTo(Equal(corev1.PullAlways), "only the Cluster's image")
+	})
+
 	It("does not rewrite an up-to-date CronJob", func() {
 		backup, _ := newLogicalBackup(true)
 		reconcileBackup(backup)

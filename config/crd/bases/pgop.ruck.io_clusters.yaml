@@ -67,6 +67,45 @@ spec:
                   image is the PostgreSQL container image to use.
                   Must be compatible with the official PostgreSQL image environment variables.
                 type: string
+              imagePullPolicy:
+                description: |-
+                  imagePullPolicy is the imagePullPolicy of every container and init
+                  container that runs spec.image: in the PostgreSQL pods, and in the
+                  logical backup and restore Jobs. Unset, Kubernetes defaults it (Always
+                  for the tag "latest" or no tag, IfNotPresent otherwise). Changing it
+                  restarts the pods once.
+                enum:
+                - Always
+                - IfNotPresent
+                - Never
+                type: string
+              imagePullSecrets:
+                description: |-
+                  imagePullSecrets are Secrets (of type kubernetes.io/dockerconfigjson, in
+                  the Cluster's namespace) used to pull images, set on every pod template
+                  pgop writes for this Cluster: the StatefulSet and the backup and restore
+                  CronJobs and Jobs. Pods that have none also get those of their
+                  ServiceAccount when they are created, but checks on the templates
+                  themselves do not see those. Changing them restarts the pods once.
+                items:
+                  description: |-
+                    LocalObjectReference contains enough information to let you locate the
+                    referenced object inside the same namespace.
+                  properties:
+                    name:
+                      default: ""
+                      description: |-
+                        Name of the referent.
+                        This field is effectively required, but due to backwards compatibility is
+                        allowed to be empty. Instances of this type with an empty value here are
+                        almost certainly wrong.
+                        More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                      type: string
+                  type: object
+                  x-kubernetes-map-type: atomic
+                maxItems: 16
+                type: array
+                x-kubernetes-list-type: atomic
               initdb:
                 description: |-
                   initdb sets how the data directory is initialized: the locale provider

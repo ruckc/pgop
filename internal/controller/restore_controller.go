@@ -292,6 +292,7 @@ echo "Restore complete"
 			},
 		},
 	}
+	applyImagePull(cluster, &job.Spec.Template.Spec, effectiveImage(cluster))
 	return job, nil
 }
 

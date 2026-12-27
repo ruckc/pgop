@@ -114,6 +114,7 @@ func (r *BackupReconciler) reconcilePhysicalBackup(ctx context.Context, backup *
 	var held time.Time
 	for _, s := range schedules {
 		cj := r.physicalCronJob(backup, cluster, layout, s.runType, s.schedule)
+		applyImagePull(cluster, &cj.Spec.JobTemplate.Spec.Template.Spec, effectiveImage(cluster))
 		if err := controllerutil.SetControllerReference(backup, cj, r.Scheme); err != nil {
 			return time.Time{}, err
 		}
