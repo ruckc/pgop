@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -279,34 +280,164 @@ func dataVolumeAnnotations(cluster *postgresv1alpha1.Cluster) map[string]string 
 	return map[string]string{AnnotationDataLayout: postgresv1alpha1.DataLayoutSubdirectory}
 }
 
-// checkMajorMatchesImage refuses a new Cluster whose spec.postgresMajorVersion
-// contradicts the major version in the image tag: the pods would run the
-// image's version with the data layout of the other one.
-func checkMajorMatchesImage(cluster *postgresv1alpha1.Cluster) error {
-	if cluster.Spec.PostgresMajorVersion == nil {
-		return nil
+// postgresTaggedImages are the images whose tag starts with the PostgreSQL
+// version (postgres:18-trixie, postgis/postgis:17-3.5, bitnami/postgresql:16.4.0,
+// pgop's own pgop-postgres:18-2.60.1). Other images tag their own version
+// (timescale/timescaledb:2.17.2-pg17): their leading digits say nothing.
+var postgresTaggedImages = []string{"postgres", "postgresql", "postgis", "pgop-postgres"}
+
+// imageTagMajor returns the PostgreSQL major version that an image's tag
+// names, or 0 when the tag does not name one: a "pgNN" part of any image's
+// tag (pgvector/pgvector:pg18-trixie, citusdata/citus:13.0.3-pg17), else the
+// leading digits of a postgresTaggedImages tag. A digest-only reference has
+// no tag.
+func imageTagMajor(image string) int {
+	ref := image
+	if i := strings.Index(ref, "@"); i >= 0 {
+		ref = ref[:i]
 	}
-	image := cluster.Spec.Image
-	if image == "" {
-		image = DefaultPostgresImage
+	colon := strings.LastIndex(ref, ":")
+	if colon < 0 || colon < strings.LastIndex(ref, "/") {
+		return 0
 	}
-	// Only images whose tag is the PostgreSQL version: other images
-	// (timescale, citus, ...) tag their own version.
-	repo := image
-	if i := strings.IndexAny(repo, "@"); i >= 0 {
-		repo = repo[:i]
+	repo, tag := ref[:colon], strings.ToLower(ref[colon+1:])
+	for _, part := range strings.FieldsFunc(tag, func(c rune) bool { return c == '-' || c == '_' || c == '.' }) {
+		digits, ok := strings.CutPrefix(part, "pg")
+		if !ok || digits == "" || strings.Trim(digits, "0123456789") != "" {
+			continue
+		}
+		// PostgreSQL 9.x to 99: other numbers are not a major version.
+		if n, err := strconv.Atoi(digits); err == nil && n >= 9 && n <= 99 {
+			return n
+		}
 	}
-	if i := strings.LastIndex(repo, ":"); i > strings.LastIndex(repo, "/") {
-		repo = repo[:i]
+	if slices.Contains(postgresTaggedImages, repo[strings.LastIndex(repo, "/")+1:]) {
+		return parsePostgresMajor(image)
 	}
-	if name := repo[strings.LastIndex(repo, "/")+1:]; name != "postgres" && name != "pgop-postgres" {
-		return nil
+	return 0
+}
+
+// servedImage reports whether the StatefulSet's pod template has served:
+// every pod runs it (no rollout in progress) and at least one is ready.
+func servedImage(sts *appsv1.StatefulSet) bool {
+	return sts.Status.CurrentRevision != "" && sts.Status.CurrentRevision == sts.Status.UpdateRevision &&
+		sts.Status.ReadyReplicas > 0
+}
+
+// runningImage is the image of the StatefulSet's PostgreSQL container.
+func runningImage(sts *appsv1.StatefulSet) string {
+	for _, c := range sts.Spec.Template.Spec.Containers {
+		if c.Name == AppNamePostgresql {
+			return c.Image
+		}
 	}
-	if tag := parsePostgresMajor(image); tag != 0 && tag != int(*cluster.Spec.PostgresMajorVersion) {
-		return fmt.Errorf("spec.postgresMajorVersion is %d but image %q is PostgreSQL %d; set spec.image to a PostgreSQL %d image, or remove spec.postgresMajorVersion",
-			*cluster.Spec.PostgresMajorVersion, image, tag, *cluster.Spec.PostgresMajorVersion)
+	return ""
+}
+
+// checkImageMajor compares the PostgreSQL major version that image's tag
+// names with the version of the data, and records the result in the
+// ImageMatchesMajorVersion condition. image is the image the pods would run:
+// spec.image for a Cluster without a StatefulSet, else the image of the
+// desired pod template (pgop's Postgres+pgBackRest image while physical
+// backups swap it in); running is the image of the StatefulSet's PostgreSQL
+// container ("" without one). The version of the data is the one running's
+// tag names when that template has served (servedImage: a template that
+// crash-loops on the data says nothing about it, and setting spec.image back
+// must stay possible), else spec.postgresMajorVersion or the leading digits
+// of the tag (resolvePostgresMajor).
+//
+// PostgreSQL refuses to start on the data of another major version, so it
+// refuses:
+//   - a new Cluster (newData) whose image names another version than the
+//     data directory is laid out for, and
+//   - a change of the pod image (image != running) to one that names another
+//     version than the data's.
+//
+// A pod image that does not change is never refused, so installing pgop does
+// not stop a Cluster that runs: a contradicting spec.postgresMajorVersion is
+// only reported, as is a tag that names no version (Unknown). It never changes
+// the pod template.
+func (r *ClusterReconciler) checkImageMajor(cluster *postgresv1alpha1.Cluster, image, running string, served, newData bool) error {
+	major, err := resolvePostgresMajor(cluster)
+	if err != nil {
+		return err
 	}
-	return nil
+	pinned := cluster.Spec.PostgresMajorVersion != nil
+	tag := imageTagMajor(image)
+	data, dataFrom := major, fmt.Sprintf("spec.postgresMajorVersion is %d", major)
+	if !pinned {
+		dataFrom = fmt.Sprintf("pgop reads PostgreSQL %d from the start of the image tag, unless spec.postgresMajorVersion says otherwise", major)
+	}
+	if t := imageTagMajor(running); t != 0 && served {
+		data, dataFrom = t, "the StatefulSet runs "+running
+	}
+
+	var refusal error
+	status, reason := metav1.ConditionTrue, ReasonImageVersionMatches
+	msg := fmt.Sprintf("Image %s is PostgreSQL %d, the version of the data", image, tag)
+	switch {
+	case tag == 0:
+		status, reason = metav1.ConditionUnknown, ReasonImageVersionUnknown
+		msg = fmt.Sprintf("pgop cannot read a PostgreSQL version from the tag of image %s, so it cannot check that the image runs "+
+			"PostgreSQL %d, the version of the data (%s). If it runs another major version, PostgreSQL will not start on "+
+			"the data; a pgNN part in the tag (e.g. pg%d-trixie) lets pgop check it", image, data, dataFrom, data)
+	case newData && tag != major:
+		status, reason = metav1.ConditionFalse, ReasonImageVersionMismatch
+		msg = fmt.Sprintf("Image %s is PostgreSQL %d, but the data directory would be laid out for PostgreSQL %d (%s). "+
+			"The StatefulSet is not created: set spec.image to a PostgreSQL %d image, or spec.postgresMajorVersion to %d",
+			image, tag, major, dataFrom, major, tag)
+		refusal = errors.New(msg)
+	case running != "" && image != running && tag != data:
+		status, reason = metav1.ConditionFalse, ReasonImageChangeRefused
+		msg = fmt.Sprintf("Image %s is PostgreSQL %d, but the data of this Cluster is PostgreSQL %d's (%s), and "+
+			"PostgreSQL %d would not start on it. pgop does not upgrade major versions, so the StatefulSet is left unchanged "+
+			"and keeps running %s: set spec.image back to a PostgreSQL %d image, or move the data to a new Cluster",
+			image, tag, data, dataFrom, tag, running, data)
+		refusal = errors.New(msg)
+	case pinned && tag != major:
+		status, reason = metav1.ConditionFalse, ReasonImageVersionMismatch
+		msg = fmt.Sprintf("Image %s is PostgreSQL %d, but spec.postgresMajorVersion is %d. pgop leaves the StatefulSet as it is; "+
+			"if its pods do not start, set spec.image back to the image they ran before. Otherwise set "+
+			"spec.postgresMajorVersion to the version the image runs only if that keeps the data directory (16 and 17 "+
+			"share one; pgop refuses a change that moves it)", image, tag, major)
+	}
+	prev := meta.FindStatusCondition(cluster.Status.Conditions, ConditionTypeImageMatchesMajorVersion)
+	if status != metav1.ConditionTrue && r.Recorder != nil && (prev == nil || prev.Reason != reason) {
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, reason, "CheckImage", "%s", msg)
+	}
+	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+		Type:               ConditionTypeImageMatchesMajorVersion,
+		Status:             status,
+		ObservedGeneration: cluster.Generation,
+		Reason:             reason,
+		Message:            msg,
+	})
+	return refusal
+}
+
+// refuseKeepingPause returns refusal, a spec pgop refuses to apply to the
+// StatefulSet, after scaling it to 0 if a physical Restore waits for that,
+// so the Restore can go on. The Restore does not change the spec: the
+// Cluster stays stopped after it until the spec is set back. Only
+// spec.replicas changes, never the pod template.
+func (r *ClusterReconciler) refuseKeepingPause(ctx context.Context, cluster *postgresv1alpha1.Cluster,
+	name types.NamespacedName, refusal error) error {
+	if !pausedForRestore(cluster) {
+		return refusal
+	}
+	sts := &appsv1.StatefulSet{}
+	if err := r.Get(ctx, name, sts); err != nil {
+		return errors.Join(refusal, err)
+	}
+	if sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0 {
+		return refusal
+	}
+	base := sts.DeepCopy()
+	sts.Spec.Replicas = new(int32(0))
+	if err := r.Patch(ctx, sts, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return errors.Join(refusal, err)
+	}
+	return refusal
 }
 
 // setPodSecurityCondition sets PodSecurityRestricted from the init containers

@@ -154,7 +154,37 @@ Keep them if you use them, or delete them as well.
   remedy.
 - No pod template changes: nothing restarts on install.
 
-## Unreleased: no ServiceAccount token in database pods
+## Unreleased: image tags checked against the major version
+
+- **Existing Clusters do not restart**: the pod templates are unchanged (a
+  test compares them with v1.8.0's), and only the status gains a condition.
+- pgop now refuses a pod image whose tag names another PostgreSQL major
+  version than the data's: on a new Cluster, and on an existing one when the
+  image changes (for example `pgvector/pgvector:pg18-trixie` to `pg19-trixie`
+  with `postgresMajorVersion: 18`, or `postgres:16` to `postgres:17`). The
+  StatefulSet is left as it is, and the Cluster is not ready (its Roles and
+  Databases wait) until the spec is set back. Before, the pods restarted on
+  the new version, which refused to start on the data: the database was down.
+- A pod image that does not change is never refused, so a Cluster that runs
+  keeps running, and setting `spec.image` back on a Cluster whose pods
+  crash-loop is always applied. Physical backups run pgop's image of
+  `postgresMajorVersion` whatever `spec.image` says, so changing `spec.image`
+  alone does not change their pods.
+- pgop reads the version from a `pgNN` part of any tag, and from the start of the
+  tag of `postgres`, `postgresql`, `postgis` and `pgop-postgres` images. Before,
+  only `postgres` and `pgop-postgres` images of new Clusters were checked. **A new
+  Cluster with an image such as `timescale/timescaledb:2.17.2-pg18` and no
+  `postgresMajorVersion` is now refused**: pgop read PostgreSQL 2 from it. Set
+  `postgresMajorVersion`.
+- A new condition, `ImageMatchesMajorVersion`, reports the check. A tag that
+  names no version (a digest, `latest`, a custom tag) gives `Unknown`
+  (`VersionUnknown`) with a Warning event, and the Cluster runs as before. A
+  Cluster whose `postgresMajorVersion` contradicts the image it runs gets
+  `VersionMismatch` and is left as it is.
+- See [Moving to a new major version](user-guide/clusters.md#moving-to-a-new-major-version)
+  for the supported path (a new Cluster, dump and restore).
+
+## v1.8.0: no ServiceAccount token in database pods
 
 - The password-sync `postStart` hook retries when PostgreSQL goes away while
   it runs. On a new Cluster's first start it could catch the temporary

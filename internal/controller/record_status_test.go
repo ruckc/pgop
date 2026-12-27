@@ -120,8 +120,8 @@ var _ = Describe("Recording a created PostgreSQL object", func() {
 		Expect(k8sClient.Create(ctx, role)).To(Succeed())
 		DeferCleanup(func(ctx SpecContext) { _ = k8sClient.Delete(ctx, role) })
 		role.Status.RoleName, role.Status.ClusterUID = pgName, "uid-of-a-deleted-cluster"
-		role.Status.ManagedSettings = []string{"work_mem"}
-		role.Status.ManagedDatabaseSettings = []postgresv1alpha1.ManagedRoleDatabaseSettings{{Database: "rec_db", Settings: []string{"work_mem"}}}
+		role.Status.ManagedSettings = []string{testWorkMem}
+		role.Status.ManagedDatabaseSettings = []postgresv1alpha1.ManagedRoleDatabaseSettings{{Database: "rec_db", Settings: []string{testWorkMem}}}
 		Expect(k8sClient.Status().Update(ctx, role)).To(Succeed())
 
 		Expect(recordCreated(ctx, k8sClient.Status(), k8sClient, role, statusRecord{nameField: "roleName", name: pgName,

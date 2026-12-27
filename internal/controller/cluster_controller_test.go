@@ -605,9 +605,10 @@ var _ = Describe("Cluster Controller", func() {
 
 			Expect(cluster.Status.SecretName).To(Equal(clusterName + "-credentials"))
 			Expect(cluster.Status.Endpoint).To(ContainSubstring(clusterName))
-			Expect(cluster.Status.Conditions).To(HaveLen(3))
+			Expect(cluster.Status.Conditions).To(HaveLen(4))
 			Expect(meta.FindStatusCondition(cluster.Status.Conditions, ConditionTypeAvailable)).NotTo(BeNil())
 			Expect(meta.FindStatusCondition(cluster.Status.Conditions, ConditionTypeExistingVolume)).NotTo(BeNil())
+			Expect(meta.IsStatusConditionTrue(cluster.Status.Conditions, ConditionTypeImageMatchesMajorVersion)).To(BeTrue())
 		})
 
 		It("should add a finalizer", func() {

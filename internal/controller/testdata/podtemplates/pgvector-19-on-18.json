@@ -1,0 +1,195 @@
+{
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "golden-pgvector-19-on-18",
+      "app.kubernetes.io/managed-by": "pgop",
+      "app.kubernetes.io/name": "postgresql"
+    }
+  },
+  "spec": {
+    "volumes": [
+      {
+        "name": "pg-socket",
+        "emptyDir": {}
+      },
+      {
+        "name": "tmp",
+        "emptyDir": {}
+      }
+    ],
+    "initContainers": [
+      {
+        "name": "data-layout-check",
+        "image": "pgvector/pgvector:pg19-trixie",
+        "command": [
+          "/bin/sh",
+          "-c",
+          "if ! [ -r \"$DATA_DIR\" ] || ! [ -x \"$DATA_DIR\" ]; then\n  echo \"pgop: cannot read the data volume $DATA_DIR as $(id -u):$(id -g); the volume must be readable and writable for the pod's group (fsGroup) or for everyone\" \u003e\u00262\n  exit 1\nfi\nfor other in $OTHER_DIRS; do\n  if [ -d \"$other\" ] \u0026\u0026 ! [ -x \"$other\" ]; then\n    echo \"pgop: cannot look into $other as $(id -u):$(id -g), where the volume may hold a PostgreSQL data directory in another layout; refusing to start\" \u003e\u00262\n    exit 1\n  fi\n  if [ -e \"$other/PG_VERSION\" ]; then\n    echo \"pgop: the volume holds a PostgreSQL data directory in $other, but this Cluster uses $PGDATA; refusing to start so no empty database is created next to it.\" \u003e\u00262\n    echo \"pgop: the data layout recorded for this Cluster (or the PostgreSQL major version) does not match its volume; see the pgop documentation on data layouts\" \u003e\u00262\n    exit 1\n  fi\ndone"
+        ],
+        "env": [
+          {
+            "name": "DATA_DIR",
+            "value": "/var/lib/postgresql"
+          },
+          {
+            "name": "PGDATA",
+            "value": "/var/lib/postgresql/18/docker"
+          },
+          {
+            "name": "OTHER_DIRS",
+            "value": "/var/lib/postgresql/pgdata"
+          }
+        ],
+        "resources": {},
+        "volumeMounts": [
+          {
+            "name": "data",
+            "readOnly": true,
+            "mountPath": "/var/lib/postgresql"
+          }
+        ],
+        "terminationMessagePath": "/dev/termination-log",
+        "terminationMessagePolicy": "File",
+        "imagePullPolicy": "IfNotPresent",
+        "securityContext": {
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "runAsNonRoot": true,
+          "readOnlyRootFilesystem": true,
+          "allowPrivilegeEscalation": false
+        }
+      }
+    ],
+    "containers": [
+      {
+        "name": "postgresql",
+        "image": "pgvector/pgvector:pg19-trixie",
+        "ports": [
+          {
+            "name": "postgresql",
+            "containerPort": 5432,
+            "protocol": "TCP"
+          }
+        ],
+        "env": [
+          {
+            "name": "POSTGRES_USER",
+            "valueFrom": {
+              "secretKeyRef": {
+                "name": "golden-pgvector-19-on-18-credentials",
+                "key": "username"
+              }
+            }
+          },
+          {
+            "name": "POSTGRES_PASSWORD",
+            "valueFrom": {
+              "secretKeyRef": {
+                "name": "golden-pgvector-19-on-18-credentials",
+                "key": "password"
+              }
+            }
+          },
+          {
+            "name": "PGDATA",
+            "value": "/var/lib/postgresql/18/docker"
+          }
+        ],
+        "resources": {},
+        "volumeMounts": [
+          {
+            "name": "data",
+            "mountPath": "/var/lib/postgresql"
+          },
+          {
+            "name": "pg-socket",
+            "mountPath": "/var/run/postgresql"
+          },
+          {
+            "name": "tmp",
+            "mountPath": "/tmp"
+          }
+        ],
+        "livenessProbe": {
+          "exec": {
+            "command": [
+              "pg_isready",
+              "-U",
+              "pgop_operator"
+            ]
+          },
+          "timeoutSeconds": 5,
+          "periodSeconds": 10,
+          "successThreshold": 1,
+          "failureThreshold": 6
+        },
+        "readinessProbe": {
+          "exec": {
+            "command": [
+              "pg_isready",
+              "-U",
+              "pgop_operator"
+            ]
+          },
+          "timeoutSeconds": 5,
+          "periodSeconds": 10,
+          "successThreshold": 1,
+          "failureThreshold": 3
+        },
+        "startupProbe": {
+          "exec": {
+            "command": [
+              "pg_isready",
+              "-U",
+              "pgop_operator"
+            ]
+          },
+          "timeoutSeconds": 5,
+          "periodSeconds": 5,
+          "successThreshold": 1,
+          "failureThreshold": 360
+        },
+        "lifecycle": {
+          "postStart": {
+            "exec": {
+              "command": [
+                "sh",
+                "-c",
+                "if [ -e \"$PGDATA/standby.signal\" ] || [ -e \"$PGDATA/recovery.signal\" ]; then exit 0; fi\ntries=0\nwhile :; do\nuntil pg_isready -q -U \"$POSTGRES_USER\" -d postgres 2\u003e/dev/null; do sleep 1; done\nif [ \"$(psql -X -U \"$POSTGRES_USER\" -d postgres -tAc 'SELECT pg_is_in_recovery()')\" != f ]; then exit 0; fi\ncase \"$(psql -X -V)\" in\n*\") 9.\"* | *\") 1\"[0-4]\".\"*)\n\tpw=$(printf '%sx' \"$POSTGRES_PASSWORD\" | sed \"s/'/''/g\"); pw=${pw%x}\n\tuser=$(printf '%sx' \"$POSTGRES_USER\" | sed 's/\"/\"\"/g'); user=${user%x}\n\tprintf '%s\\n' \"SET log_statement = 'none';\" \"SET log_min_duration_statement = -1;\" \\\n\t\t\"SET log_min_error_statement = 'panic';\" \"ALTER ROLE \\\"$user\\\" WITH PASSWORD '$pw';\" |\n\t\tpsql -X -q -v ON_ERROR_STOP=1 -U \"$POSTGRES_USER\" -d postgres\n\t;;\n*)\n\tpsql -X -q -v ON_ERROR_STOP=1 -U \"$POSTGRES_USER\" -d postgres \u003c\u003c'SQL'\nSET log_statement = 'none';\nSET log_min_duration_statement = -1;\nSET log_min_error_statement = 'panic';\n\\getenv pgop_password POSTGRES_PASSWORD\n\\getenv pgop_user POSTGRES_USER\nALTER ROLE :\"pgop_user\" WITH PASSWORD :'pgop_password';\nSQL\n\t;;\nesac \u0026\u0026 exit 0\ntries=$((tries + 1))\n[ \"$tries\" -lt 30 ] || exit 1\nsleep 1\ndone\n"
+              ]
+            }
+          }
+        },
+        "terminationMessagePath": "/dev/termination-log",
+        "terminationMessagePolicy": "File",
+        "imagePullPolicy": "IfNotPresent",
+        "securityContext": {
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "runAsNonRoot": true,
+          "readOnlyRootFilesystem": true,
+          "allowPrivilegeEscalation": false
+        }
+      }
+    ],
+    "restartPolicy": "Always",
+    "terminationGracePeriodSeconds": 30,
+    "dnsPolicy": "ClusterFirst",
+    "automountServiceAccountToken": false,
+    "securityContext": {
+      "runAsUser": 999,
+      "runAsGroup": 999,
+      "fsGroup": 999,
+      "seccompProfile": {
+        "type": "RuntimeDefault"
+      }
+    },
+    "schedulerName": "default-scheduler"
+  }
+}
