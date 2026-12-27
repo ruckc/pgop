@@ -256,6 +256,16 @@ const (
 	ReasonPreExistingPVC        = "PreExistingPVC"
 	ReasonNewVolume             = "NewVolume"
 
+	// ConditionTypeImageMatchesMajorVersion reports whether the PostgreSQL
+	// major version that the image tag names is the one the data directory
+	// is laid out for (see checkImageMajor). Only status: it never changes
+	// the pod template.
+	ConditionTypeImageMatchesMajorVersion = "ImageMatchesMajorVersion"
+	ReasonImageVersionMatches             = "Matches"
+	ReasonImageVersionMismatch            = "VersionMismatch"
+	ReasonImageChangeRefused              = "ImageChangeRefused"
+	ReasonImageVersionUnknown             = "VersionUnknown"
+
 	// LabelRole is set by the operator on every PostgreSQL pod: primary or
 	// replica. The "<cluster>-ro" Service selects role=replica.
 	LabelRole        = "pgop.ruck.io/role"

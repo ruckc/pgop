@@ -1030,7 +1030,10 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	err = r.Get(ctx, types.NamespacedName{Name: stsName, Namespace: cluster.Namespace}, sts)
 	if err == nil {
 		if err := checkDataDirectoryKept(sts, layout); err != nil {
-			return err
+			// Report the image in the condition too (pgop refuses it
+			// anyway).
+			_ = r.checkImageMajor(cluster, effectiveImage(cluster), runningImage(sts), servedImage(sts), false)
+			return r.refuseKeepingPause(ctx, cluster, client.ObjectKeyFromObject(sts), err)
 		}
 		initContainers = keepDataLayoutCheck(sts, layout, initContainers)
 		// Record the data owner before the template changes (see
@@ -1052,8 +1055,8 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		if growing {
 			keepWALLimits(growthRefused, backup, sts.Spec.Template.Spec.Containers, containers)
 		}
-		if backup == nil && len(sts.Spec.Template.Spec.Containers) > 0 {
-			r.keepPgopImage(cluster, backupState, sts.Spec.Template.Spec.Containers[0].Image, containers, initContainers)
+		if err := r.checkPodImage(ctx, cluster, backup, backupState, sts, containers, initContainers); err != nil {
+			return err
 		}
 		r.setPodSecurityCondition(cluster, initContainers, migrating)
 		replicas := statefulSetReplicas(cluster, sts)
@@ -1221,9 +1224,7 @@ func (r *ClusterReconciler) detectExistingVolume(ctx context.Context, cluster *p
 			Reason:             ReasonNewVolume,
 			Message:            fmt.Sprintf("StatefulSet created without a pre-existing data PVC; %s will be provisioned fresh", pvcName),
 		})
-		// Only for new data: a Cluster that already ran keeps what it ran
-		// with when its StatefulSet is recreated.
-		return false, checkMajorMatchesImage(cluster)
+		return false, r.checkImageMajor(cluster, effectiveImage(cluster), "", false, true)
 	}
 
 	msg := fmt.Sprintf("Starting on pre-existing PersistentVolumeClaim %s; PostgreSQL will reuse its existing data", pvcName)
@@ -1238,7 +1239,9 @@ func (r *ClusterReconciler) detectExistingVolume(ctx context.Context, cluster *p
 	if r.Recorder != nil {
 		r.Recorder.Eventf(cluster, pvc, corev1.EventTypeWarning, ReasonPreExistingPVC, "CreateStatefulSet", "%s", msg)
 	}
-	return true, nil
+	// A Cluster that already ran keeps what it ran with when its
+	// StatefulSet is recreated on its volume: a mismatch is only reported.
+	return true, r.checkImageMajor(cluster, effectiveImage(cluster), "", false, false)
 }
 
 // defaultPostgresID is the UID and GID of the postgres user in the official
@@ -1889,6 +1892,25 @@ func (r *ClusterReconciler) clustersForTLSSecret(ctx context.Context, obj client
 		}
 	}
 	return requests
+}
+
+// checkPodImage decides the image of the pod template: pgop's
+// Postgres+pgBackRest image while physical backups swap it in (already in
+// containers) or keepPgopImage keeps it, else spec.image. It refuses an image
+// that names another PostgreSQL major version than the running one
+// (checkImageMajor), leaving status.pgopImageSwappedFrom as it was.
+func (r *ClusterReconciler) checkPodImage(ctx context.Context, cluster *postgresv1alpha1.Cluster, backup *postgresv1alpha1.Backup,
+	backupState physicalBackupState, sts *appsv1.StatefulSet, containers, initContainers []corev1.Container) error {
+	running := runningImage(sts)
+	swappedFrom := cluster.Status.PgopImageSwappedFrom
+	if backup == nil && running != "" {
+		r.keepPgopImage(cluster, backupState, running, containers, initContainers)
+	}
+	if err := r.checkImageMajor(cluster, containers[0].Image, running, servedImage(sts), false); err != nil {
+		cluster.Status.PgopImageSwappedFrom = swappedFrom
+		return r.refuseKeepingPause(ctx, cluster, client.ObjectKeyFromObject(sts), err)
+	}
+	return nil
 }
 
 // keepPgopImage keeps pgop's Postgres+pgBackRest image on a Cluster that no
