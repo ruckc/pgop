@@ -271,7 +271,7 @@ echo "Restore complete"
 	job.Spec.Template.Spec.Containers = []corev1.Container{
 		{
 			Name:            "pg-restore",
-			Image:           cluster.Spec.Image,
+			Image:           effectiveImage(cluster),
 			SecurityContext: restoreContainerSecurityContext(true),
 			Command:         []string{shBin, "-c", restoreScript},
 			// PGHOST is the Service FQDN, the name the server certificate is

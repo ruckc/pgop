@@ -214,7 +214,7 @@ var _ = Describe("Restore Controller", func() {
 		Expect(pod.ImagePullSecrets).To(Equal(enzarbPullSecrets))
 		Expect(pod.Containers[0].Image).To(Equal(DefaultPostgresImage))
 		Expect(pod.Containers[0].ImagePullPolicy).To(Equal(corev1.PullAlways))
-		Expect(pod.InitContainers[0].ImagePullPolicy).NotTo(Equal(corev1.PullAlways), "the S3 download is another image")
+		Expect(pod.InitContainers[0].ImagePullPolicy).To(Equal(defaultPullPolicy(awsCLIImage)), "the S3 download is another image")
 	})
 
 	It("should restore into the Database's effective PostgreSQL name", func() {

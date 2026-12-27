@@ -70,10 +70,13 @@ spec:
               imagePullPolicy:
                 description: |-
                   imagePullPolicy is the imagePullPolicy of every container and init
-                  container that runs spec.image: in the PostgreSQL pods, and in the
-                  logical backup and restore Jobs. Unset, Kubernetes defaults it (Always
-                  for the tag "latest" or no tag, IfNotPresent otherwise). Changing it
-                  restarts the pods once.
+                  container of the PostgreSQL pods (they run spec.image, or pgop's
+                  Postgres+pgBackRest image that replaces an official image while a
+                  physical Backup names the Cluster), and of the backup and restore Job
+                  containers that run spec.image or the Backup's pgBackRest image (not the
+                  S3 tools). Unset, pgop leaves the policy to Kubernetes (Always for the
+                  tag "latest" or no tag, IfNotPresent otherwise). Setting, changing or
+                  removing it restarts the pods once.
                 enum:
                 - Always
                 - IfNotPresent
@@ -105,7 +108,12 @@ spec:
                   x-kubernetes-map-type: atomic
                 maxItems: 16
                 type: array
-                x-kubernetes-list-type: atomic
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+                x-kubernetes-validations:
+                - message: imagePullSecrets entries need a name
+                  rule: self.all(s, has(s.name) && size(s.name) > 0)
               initdb:
                 description: |-
                   initdb sets how the data directory is initialized: the locale provider

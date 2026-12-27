@@ -59,10 +59,13 @@ type ClusterSpec struct {
 	Image string `json:"image,omitempty"`
 
 	// imagePullPolicy is the imagePullPolicy of every container and init
-	// container that runs spec.image: in the PostgreSQL pods, and in the
-	// logical backup and restore Jobs. Unset, Kubernetes defaults it (Always
-	// for the tag "latest" or no tag, IfNotPresent otherwise). Changing it
-	// restarts the pods once.
+	// container of the PostgreSQL pods (they run spec.image, or pgop's
+	// Postgres+pgBackRest image that replaces an official image while a
+	// physical Backup names the Cluster), and of the backup and restore Job
+	// containers that run spec.image or the Backup's pgBackRest image (not the
+	// S3 tools). Unset, pgop leaves the policy to Kubernetes (Always for the
+	// tag "latest" or no tag, IfNotPresent otherwise). Setting, changing or
+	// removing it restarts the pods once.
 	// +optional
 	// +kubebuilder:validation:Enum=Always;IfNotPresent;Never
 	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy,omitempty"`
@@ -74,8 +77,10 @@ type ClusterSpec struct {
 	// ServiceAccount when they are created, but checks on the templates
 	// themselves do not see those. Changing them restarts the pods once.
 	// +optional
-	// +listType=atomic
+	// +listType=map
+	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:XValidation:rule="self.all(s, has(s.name) && size(s.name) > 0)",message="imagePullSecrets entries need a name"
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// postgresMajorVersion is the PostgreSQL major version of the image.

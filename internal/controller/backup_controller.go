@@ -311,7 +311,7 @@ echo "Uploaded to $DEST"
 							InitContainers: []corev1.Container{
 								{
 									Name:  "pg-dump",
-									Image: cluster.Spec.Image,
+									Image: effectiveImage(cluster),
 									SecurityContext: &corev1.SecurityContext{
 										AllowPrivilegeEscalation: new(bool),
 										Capabilities: &corev1.Capabilities{

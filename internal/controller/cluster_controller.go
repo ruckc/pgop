@@ -18,7 +18,6 @@ package controller
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -1066,7 +1065,8 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 			replicas = 0
 		}
 		if err := r.convergeStatefulSet(ctx, sts, metaChanged, replicas, labels, containers, initContainers,
-			volumes, postgresPodSecurityContext(cluster), cluster.Spec.ImagePullSecrets, desiredPVCRetentionPolicy(cluster), tokenWaiting); err != nil {
+			volumes, postgresPodSecurityContext(cluster), cluster.Spec.ImagePullSecrets, cluster.Spec.ImagePullPolicy,
+			desiredPVCRetentionPolicy(cluster), tokenWaiting); err != nil {
 			return err
 		}
 		// Once every pod has run the ownership change, record the new owner:
@@ -1101,6 +1101,10 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	if migrateVolume {
 		dataOwnerAnnotation = dataOwnerUnknown
 	}
+	stsAnnotations := map[string]string{AnnotationDataOwner: dataOwnerAnnotation}
+	if p := cluster.Spec.ImagePullPolicy; p != "" {
+		stsAnnotations[AnnotationImagePullPolicy] = string(p)
+	}
 	if layout.NeedsVolumeFix() || migrateVolume {
 		initContainers = withVolumePermissions(initContainers, migrateVolume)
 	}
@@ -1118,7 +1122,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 			Name:        stsName,
 			Namespace:   cluster.Namespace,
 			Labels:      labels,
-			Annotations: map[string]string{AnnotationDataOwner: dataOwnerAnnotation},
+			Annotations: stsAnnotations,
 		},
 		Spec: appsv1.StatefulSetSpec{
 			ServiceName:                          cluster.Name,
@@ -1529,7 +1533,8 @@ func postgresProbe(periodSeconds, failureThreshold int32) *corev1.Probe {
 // pod rollouts.
 func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1.StatefulSet, metaChanged bool, replicas int32, labels map[string]string,
 	containers []corev1.Container, initContainers []corev1.Container, volumes []corev1.Volume, podSecurity *corev1.PodSecurityContext,
-	pullSecrets []corev1.LocalObjectReference, retention *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy, tokenWaiting *bool) error {
+	pullSecrets []corev1.LocalObjectReference, pullPolicy corev1.PullPolicy,
+	retention *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy, tokenWaiting *bool) error {
 	templateBefore := sts.Spec.Template.DeepCopy()
 	// Init containers are operator-owned (only the replication bootstrap).
 	// They are compared like the main container, so server-side defaults do
@@ -1579,6 +1584,9 @@ func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1
 	if convergeContainerList(&sts.Spec.Template.Spec.Containers, containers) {
 		changed = true
 	}
+	if convergeImagePullPolicy(sts, pullPolicy) {
+		metaChanged = true
+	}
 
 	// Undoes the upgrade-only changes made above while they wait for their
 	// turn; the comparison below then finds no template change.
@@ -1623,9 +1631,9 @@ func convergeContainerList(cur *[]corev1.Container, desired []corev1.Container) 
 // convergeContainer overwrites the fields of existing that pgop derives from
 // the Cluster spec (image, args, ports, env, volume mounts, resources, security
 // context, probes, and the password-sync lifecycle hook) with the desired
-// values, and the imagePullPolicy (spec.imagePullPolicy, else the API
-// server's default for the image). Other fields the API server defaults
-// (TerminationMessagePath, etc.) are left untouched so reconciling an
+// values, and spec.imagePullPolicy when set. Fields the API server defaults
+// on its own (ImagePullPolicy, TerminationMessagePath, etc.) are left
+// untouched otherwise so reconciling an
 // unchanged cluster does not perpetually diff against server-side defaults.
 // Returns whether anything was actually changed.
 func convergeContainer(existing *corev1.Container, desired corev1.Container) bool {
@@ -1635,11 +1643,10 @@ func convergeContainer(existing *corev1.Container, desired corev1.Container) boo
 		existing.Image = desired.Image
 		changed = true
 	}
-	// Unset, the policy is what the API server defaults for the image (what
-	// an existing container already has, so it does not change); a policy
-	// set before is reset to that default.
-	if policy := cmp.Or(desired.ImagePullPolicy, defaultPullPolicy(desired.Image)); existing.ImagePullPolicy != policy {
-		existing.ImagePullPolicy = policy
+	// Only spec.imagePullPolicy is applied: unset, the policy the container
+	// has stays (see convergeImagePullPolicy).
+	if desired.ImagePullPolicy != "" && existing.ImagePullPolicy != desired.ImagePullPolicy {
+		existing.ImagePullPolicy = desired.ImagePullPolicy
 		changed = true
 	}
 	if !apiequality.Semantic.DeepEqual(existing.Command, desired.Command) {

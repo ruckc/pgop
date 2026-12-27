@@ -131,13 +131,10 @@ Keep them if you use them, or delete them as well.
   `Never`) and `imagePullSecrets`, for registries that need them on the pod
   templates themselves, such as enzarb.io. See
   [Private registries](user-guide/clusters.md#private-registries).
-- **Existing Clusters do not restart**: without the fields the pod templates
-  are unchanged (a test compares them with v1.8.0's). Setting them on a
-  Cluster restarts its pods once.
-- pgop now also keeps each container's pull policy at the Kubernetes default
-  for its current image when the field is unset. Before, a container kept the
-  policy defaulted for the image it was created with, so a Cluster moved from
-  a pinned tag to `latest` kept `IfNotPresent`; such a Cluster restarts once.
+- **Existing Clusters do not restart**: without the fields pgop writes the
+  same pod templates as before (a test compares them with v1.8.0's), and it
+  never changes a pull policy it did not set itself. Setting either field on
+  a Cluster restarts its pods once, and so does removing it again.
 
 ## v1.9.2: a logical Restore only into a Database of its Cluster
 

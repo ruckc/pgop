@@ -413,6 +413,12 @@ const (
 	// init container, which changes the ownership.
 	AnnotationDataOwner = "pgop.ruck.io/data-owner"
 
+	// AnnotationImagePullPolicy on the StatefulSet records the
+	// spec.imagePullPolicy pgop applied to its containers, so that removing
+	// the field resets them to the Kubernetes default (and pgop leaves a pull
+	// policy it did not set alone).
+	AnnotationImagePullPolicy = "pgop.ruck.io/image-pull-policy"
+
 	// AnnotationDataLayout on a data PVC records that the data directory is
 	// a subdirectory of the volume (status.dataLayout Subdirectory), so a
 	// Cluster recreated on a retained volume finds it.

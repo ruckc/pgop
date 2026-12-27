@@ -45,7 +45,7 @@ spec:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `image` | string | `postgres:18` | PostgreSQL container image |
-| `imagePullPolicy` | string | Kubernetes default | `Always`, `IfNotPresent` or `Never`, for every container running `image`. See [Private registries](#private-registries) |
+| `imagePullPolicy` | string | Kubernetes default | `Always`, `IfNotPresent` or `Never`, for the containers of the PostgreSQL pods and the backup and restore Jobs. See [Private registries](#private-registries) |
 | `imagePullSecrets` | list | - | Pull Secrets (`- name: <secret>`) set on every pod template pgop writes for the Cluster. See [Private registries](#private-registries) |
 | `replicas` | int | `1` | Number of instances, 1-10: one primary plus asynchronous streaming standbys. See [Replication](replication.md) |
 | `port` | int | `5432` | PostgreSQL listen port |
@@ -824,17 +824,23 @@ a custom image must contain pgBackRest itself (see
 
 ### Private registries
 
-`imagePullPolicy` sets the pull policy of every container and init container
-that runs `spec.image`: `postgresql`, `data-layout-check` and the other
-containers of the PostgreSQL pods, and the `pg_dump` and `pg_restore`
-containers of logical backups and restores. Containers of other images
-(the S3 tools, pgop's pgBackRest image) keep the Kubernetes default. It
-accepts the three Kubernetes values, `Always`, `IfNotPresent` and `Never`.
-Unset, Kubernetes picks: `Always` for the tag `latest` or no tag,
-`IfNotPresent` otherwise.
+`imagePullPolicy` sets the pull policy of:
+
+- every container and init container of the PostgreSQL pods (`postgresql`,
+  `data-layout-check`, `volume-permissions`, the replication bootstrap, the
+  pgBackRest sidecar). They run `spec.image`, or pgop's Postgres+pgBackRest
+  image while a physical Backup names a Cluster on an official image;
+- the containers of backup and restore Jobs that run `spec.image` (`pg_dump`,
+  `pg_restore`) or the Backup's pgBackRest image. The S3 tools of logical
+  backups and restores (`amazon/aws-cli`) keep the Kubernetes default.
+
+It accepts the three Kubernetes values, `Always`, `IfNotPresent` and `Never`.
+Unset, pgop leaves the policy to Kubernetes (`Always` for the tag `latest` or
+no tag, `IfNotPresent` otherwise) and never changes a policy it did not set.
+Removing the field resets the containers to that default.
 
 `imagePullSecrets` names Secrets of type `kubernetes.io/dockerconfigjson` in
-the Cluster's namespace. pgop sets them on every pod template it writes for
+the Cluster's namespace, each once and with a name. pgop sets them on every pod template it writes for
 the Cluster: the StatefulSet, and the backup and restore CronJobs and Jobs.
 A pod without pull secrets also gets its ServiceAccount's when it is
 created, but an admission policy that checks the StatefulSet or Job

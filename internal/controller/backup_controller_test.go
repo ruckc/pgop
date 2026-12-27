@@ -165,7 +165,7 @@ var _ = Describe("Backup Controller", func() {
 		Expect(pod.InitContainers[0].Image).To(Equal(DefaultPostgresImage))
 		Expect(pod.InitContainers[0].ImagePullPolicy).To(Equal(corev1.PullAlways))
 		Expect(pod.Containers[0].Image).To(Equal(awsCLIImage))
-		Expect(pod.Containers[0].ImagePullPolicy).NotTo(Equal(corev1.PullAlways), "only the Cluster's image")
+		Expect(pod.Containers[0].ImagePullPolicy).To(Equal(defaultPullPolicy(awsCLIImage)), "only the Cluster's image")
 	})
 
 	It("does not rewrite an up-to-date CronJob", func() {

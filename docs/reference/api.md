@@ -27,14 +27,15 @@ spec:
   # 18 are tested; see User Guide -> Clusters -> Supported Images.
   image: string
 
-  # Pull policy of every container running image (PostgreSQL pods,
-  # logical backup and restore Jobs): Always, IfNotPresent or Never.
-  # Unset: the Kubernetes default. Changing it restarts the pods once.
+  # Pull policy of every container of the PostgreSQL pods, and of the
+  # backup and restore Job containers that run image or the Backup's
+  # pgBackRest image: Always, IfNotPresent or Never. Unset: the Kubernetes
+  # default, never changed by pgop. Changing it restarts the pods once.
   imagePullPolicy: string
 
   # Pull Secrets (kubernetes.io/dockerconfigjson, same namespace) set on
   # every pod template pgop writes for the Cluster: the StatefulSet and
-  # the backup and restore CronJobs and Jobs (max 16).
+  # the backup and restore CronJobs and Jobs (max 16, unique names).
   imagePullSecrets:
     - name: string
 
