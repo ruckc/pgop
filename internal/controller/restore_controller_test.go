@@ -29,6 +29,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -96,7 +97,18 @@ var _ = Describe("Restore Controller", func() {
 		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
 	}
 
-	newDatabase := func(name, cluster string) {
+	// markManaged records db as managing its PostgreSQL database on the
+	// Cluster named cluster, as the Database controller does once it created
+	// or adopted it.
+	markManaged := func(db *postgresv1alpha1.Database, cluster string) {
+		c := &postgresv1alpha1.Cluster{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: cluster, Namespace: RestoreNamespace}, c)).To(Succeed())
+		db.Status.DatabaseName = db.PostgresName()
+		db.Status.ClusterUID = string(c.UID)
+		Expect(k8sClient.Status().Update(ctx, db)).To(Succeed())
+	}
+
+	newUnmanagedDatabase := func(name, cluster string) *postgresv1alpha1.Database {
 		db := &postgresv1alpha1.Database{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: RestoreNamespace},
 			Spec: postgresv1alpha1.DatabaseSpec{
@@ -105,6 +117,37 @@ var _ = Describe("Restore Controller", func() {
 			},
 		}
 		Expect(k8sClient.Create(ctx, db)).To(Succeed())
+		return db
+	}
+
+	newDatabase := func(name, cluster string) {
+		markManaged(newUnmanagedDatabase(name, cluster), cluster)
+	}
+
+	// logicalRestore creates a logical Restore of a new BackupRun into
+	// Database db of cluster and reconciles it once.
+	logicalRestore := func(cluster, db string) *postgresv1alpha1.Restore {
+		restore := &postgresv1alpha1.Restore{
+			ObjectMeta: metav1.ObjectMeta{Name: "restore-" + suffix, Namespace: RestoreNamespace},
+			Spec: postgresv1alpha1.RestoreSpec{
+				Type:         postgresv1alpha1.BackupTypeLogical,
+				BackupRunRef: postgresv1alpha1.ClusterReference{Name: newBackupRun(suffix)},
+				ClusterRef:   postgresv1alpha1.ClusterReference{Name: cluster},
+				DatabaseRef:  &postgresv1alpha1.ClusterReference{Name: db},
+			},
+		}
+		Expect(k8sClient.Create(ctx, restore)).To(Succeed())
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(restore)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(restore), restore)).To(Succeed())
+		return restore
+	}
+
+	expectFailedWithoutJob := func(restore *postgresv1alpha1.Restore, message string) {
+		Expect(restore.Status.Phase).To(Equal(postgresv1alpha1.RestorePhaseFailed))
+		Expect(meta.FindStatusCondition(restore.Status.Conditions, ConditionTypeAvailable).Message).To(ContainSubstring(message))
+		err := k8sClient.Get(ctx, types.NamespacedName{Name: restore.Name + "-restore", Namespace: RestoreNamespace}, &batchv1.Job{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	}
 
 	It("should create a logical restore Job and mark the Restore Running", func() {
@@ -167,6 +210,7 @@ var _ = Describe("Restore Controller", func() {
 			},
 		}
 		Expect(k8sClient.Create(ctx, db)).To(Succeed())
+		markManaged(db, clusterName)
 
 		restore := &postgresv1alpha1.Restore{
 			ObjectMeta: metav1.ObjectMeta{Name: "restore-" + suffix, Namespace: RestoreNamespace},
@@ -187,6 +231,120 @@ var _ = Describe("Restore Controller", func() {
 		job := &batchv1.Job{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: restore.Name + "-restore", Namespace: RestoreNamespace}, job)).To(Succeed())
 		Expect(job.Spec.Template.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{Name: envPGDatabase, Value: testPGDatabaseName}))
+	})
+
+	It("should fail a logical restore into a Database of another Cluster, without a Job", func() {
+		runName := newBackupRun(suffix)
+		liveCluster, otherCluster := "live-"+suffix, "rehearsal-"+suffix
+		newCluster(liveCluster)
+		newCluster(otherCluster)
+		newDatabase("db-"+suffix, otherCluster)
+
+		restore := &postgresv1alpha1.Restore{
+			ObjectMeta: metav1.ObjectMeta{Name: "restore-" + suffix, Namespace: RestoreNamespace},
+			Spec: postgresv1alpha1.RestoreSpec{
+				Type:         postgresv1alpha1.BackupTypeLogical,
+				BackupRunRef: postgresv1alpha1.ClusterReference{Name: runName},
+				ClusterRef:   postgresv1alpha1.ClusterReference{Name: liveCluster},
+				DatabaseRef:  &postgresv1alpha1.ClusterReference{Name: "db-" + suffix},
+			},
+		}
+		Expect(k8sClient.Create(ctx, restore)).To(Succeed())
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{
+			NamespacedName: types.NamespacedName{Name: restore.Name, Namespace: RestoreNamespace},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: restore.Name, Namespace: RestoreNamespace}, restore)).To(Succeed())
+		Expect(restore.Status.Phase).To(Equal(postgresv1alpha1.RestorePhaseFailed))
+		Expect(meta.FindStatusCondition(restore.Status.Conditions, ConditionTypeAvailable).Message).To(ContainSubstring("is a Database of Cluster"))
+		err = k8sClient.Get(ctx, types.NamespacedName{Name: restore.Name + "-restore", Namespace: RestoreNamespace}, &batchv1.Job{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
+
+	It("should wait for a Database that has not created its database yet, then restore", func() {
+		clusterName := "cluster-" + suffix
+		newCluster(clusterName)
+		db := newUnmanagedDatabase("db-"+suffix, clusterName)
+
+		restore := logicalRestore(clusterName, db.Name)
+		Expect(restore.Status.Phase).To(Equal(postgresv1alpha1.RestorePhasePending))
+		Expect(meta.FindStatusCondition(restore.Status.Conditions, ConditionTypeAvailable).Message).To(ContainSubstring("has not created"))
+		err := k8sClient.Get(ctx, types.NamespacedName{Name: restore.Name + "-restore", Namespace: RestoreNamespace}, &batchv1.Job{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		markManaged(db, clusterName)
+		res, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(restore)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(restore), restore)).To(Succeed())
+		Expect(restore.Status.Phase).To(Equal(postgresv1alpha1.RestorePhaseRunning))
+	})
+
+	It("should follow its own Job when the status write after creating it failed", func() {
+		clusterName := "cluster-" + suffix
+		newCluster(clusterName)
+		newDatabase("db-"+suffix, clusterName)
+		restore := logicalRestore(clusterName, "db-"+suffix)
+		Expect(restore.Status.JobName).NotTo(BeEmpty())
+		// As if the status write had been lost.
+		restore.Status = postgresv1alpha1.RestoreStatus{}
+		Expect(k8sClient.Status().Update(ctx, restore)).To(Succeed())
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(restore)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(restore), restore)).To(Succeed())
+		Expect(restore.Status.JobName).To(Equal(restore.Name + "-restore"))
+		Expect(restore.Status.Phase).To(Equal(postgresv1alpha1.RestorePhaseRunning))
+	})
+
+	It("should fail once the wait is over, and stay failed", func() {
+		saved := restoreWaitTimeout
+		restoreWaitTimeout = 0
+		DeferCleanup(func() { restoreWaitTimeout = saved })
+		clusterName := "cluster-" + suffix
+		newCluster(clusterName)
+		// A Database pgop refused (DatabaseNotManaged, a duplicate name)
+		// never records a database.
+		db := newUnmanagedDatabase("db-"+suffix, clusterName)
+
+		restore := logicalRestore(clusterName, db.Name)
+		expectFailedWithoutJob(restore, "has not created")
+
+		By("not building the Job later, once the Database manages its database")
+		markManaged(db, clusterName)
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(restore)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(restore), restore)).To(Succeed())
+		expectFailedWithoutJob(restore, "has not created")
+	})
+
+	It("should fail a logical restore into a Database recorded on an earlier Cluster of the same name", func() {
+		clusterName := "cluster-" + suffix
+		newCluster(clusterName)
+		db := newUnmanagedDatabase("db-"+suffix, clusterName)
+		db.Status.DatabaseName, db.Status.ClusterUID = db.PostgresName(), "uid-of-a-deleted-cluster"
+		Expect(k8sClient.Status().Update(ctx, db)).To(Succeed())
+
+		expectFailedWithoutJob(logicalRestore(clusterName, db.Name), "does not manage PostgreSQL database")
+	})
+
+	It("should fail a logical restore into a Database that is being deleted", func() {
+		clusterName := "cluster-" + suffix
+		newCluster(clusterName)
+		db := newUnmanagedDatabase("db-"+suffix, clusterName)
+		markManaged(db, clusterName)
+		db.Finalizers = []string{databaseFinalizer}
+		Expect(k8sClient.Update(ctx, db)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, db)).To(Succeed())
+		DeferCleanup(func(ctx SpecContext) {
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(db), db)).To(Succeed())
+			db.Finalizers = nil
+			Expect(k8sClient.Update(ctx, db)).To(Succeed())
+		})
+
+		expectFailedWithoutJob(logicalRestore(clusterName, db.Name), "is being deleted")
 	})
 
 	It("should fail a logical restore that omits databaseRef", func() {

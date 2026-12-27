@@ -306,7 +306,7 @@ Kubernetes cluster:
 | `type` | string | **required** | `logical` or `physical` |
 | `backupRunRef.name` | string | **required** | `BackupRun` to restore from (same namespace) |
 | `clusterRef.name` | string | **required** | Target `Cluster` (same namespace) |
-| `databaseRef.name` | string | required for `logical` | Target `Database` |
+| `databaseRef.name` | string | required for `logical` | Target `Database`: a Database of `clusterRef` that manages its PostgreSQL database there (waited for up to 15 minutes, then the Restore fails without a Job, and stays failed) |
 | `targetTime` | RFC3339 timestamp | - | Point-in-time target (physical only; second precision) |
 
 ## Status

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -106,21 +107,48 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 
+	// A logical Restore that failed before its Job was created stays failed:
+	// its spec cannot change, and building the Job again on a later
+	// reconcile (a resync, an operator restart) would run pg_restore --clean
+	// hours or months later, once whatever stopped it had changed. A retry
+	// is a new Restore.
+	if restore.Status.Phase == postgresv1alpha1.RestorePhaseFailed ||
+		restore.Status.Phase == postgresv1alpha1.RestorePhaseSucceeded {
+		return ctrl.Result{}, nil
+	}
+
 	// No Job yet: build and create it.
 	job, err := r.buildRestoreJob(ctx, restore)
-	if err != nil {
+	var wait *restoreWaitError
+	switch {
+	case errors.As(err, &wait) && time.Since(restore.CreationTimestamp.Time) < restoreWaitTimeout:
+		return r.markWaiting(ctx, restore, err)
+	case wait != nil || isRestoreSpecError(err):
 		log.Error(err, "Failed to build restore Job")
 		return r.markFailed(ctx, restore, err)
+	case err != nil:
+		// An API error: retried with backoff, the Restore is not failed.
+		return ctrl.Result{}, err
 	}
 
 	if err := controllerutil.SetControllerReference(restore, job, r.Scheme); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.Create(ctx, job); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+		if !apierrors.IsAlreadyExists(err) {
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, err
+		// The Job may be this Restore's own, created by a reconcile whose
+		// status write failed: follow it rather than requeueing for ever
+		// while it runs untracked.
+		existing := &batchv1.Job{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(job), existing); err != nil {
+			return ctrl.Result{RequeueAfter: time.Second}, client.IgnoreNotFound(err)
+		}
+		if !metav1.IsControlledBy(existing, restore) {
+			return r.markFailed(ctx, restore, fmt.Errorf("job %s exists and does not belong to this Restore", job.Name))
+		}
+		job = existing
 	}
 
 	restore.Status.JobName = job.Name
@@ -146,24 +174,24 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 func (r *RestoreReconciler) buildRestoreJob(ctx context.Context, restore *postgresv1alpha1.Restore) (*batchv1.Job, error) {
 	backupRun := &postgresv1alpha1.BackupRun{}
 	if err := r.Get(ctx, types.NamespacedName{Name: restore.Spec.BackupRunRef.Name, Namespace: restore.Namespace}, backupRun); err != nil {
-		return nil, fmt.Errorf("failed to get backupRun %s: %w", restore.Spec.BackupRunRef.Name, err)
+		return nil, waitOnNotFound(fmt.Errorf("failed to get backupRun %s: %w", restore.Spec.BackupRunRef.Name, err))
 	}
 
 	backup := &postgresv1alpha1.Backup{}
 	if err := r.Get(ctx, types.NamespacedName{Name: backupRun.Spec.BackupRef.Name, Namespace: restore.Namespace}, backup); err != nil {
-		return nil, fmt.Errorf("failed to get backup %s: %w", backupRun.Spec.BackupRef.Name, err)
+		return nil, waitOnNotFound(fmt.Errorf("failed to get backup %s: %w", backupRun.Spec.BackupRef.Name, err))
 	}
 
 	cluster := &postgresv1alpha1.Cluster{}
 	if err := r.Get(ctx, types.NamespacedName{Name: restore.Spec.ClusterRef.Name, Namespace: restore.Namespace}, cluster); err != nil {
-		return nil, fmt.Errorf("failed to get cluster %s: %w", restore.Spec.ClusterRef.Name, err)
+		return nil, waitOnNotFound(fmt.Errorf("failed to get cluster %s: %w", restore.Spec.ClusterRef.Name, err))
 	}
 
 	switch restore.Spec.Type {
 	case postgresv1alpha1.BackupTypeLogical:
 		return r.buildLogicalRestoreJob(ctx, restore, backup, backupRun, cluster)
 	default:
-		return nil, fmt.Errorf("unsupported restore type %q", restore.Spec.Type)
+		return nil, &restoreSpecError{err: fmt.Errorf("unsupported restore type %q", restore.Spec.Type)}
 	}
 }
 
@@ -177,15 +205,27 @@ func (r *RestoreReconciler) buildLogicalRestoreJob(
 	cluster *postgresv1alpha1.Cluster,
 ) (*batchv1.Job, error) {
 	if restore.Spec.DatabaseRef == nil {
-		return nil, fmt.Errorf("databaseRef is required for logical restores")
+		return nil, &restoreSpecError{err: fmt.Errorf("databaseRef is required for logical restores")}
 	}
 	if backupRun.Status.Location == "" {
-		return nil, fmt.Errorf("backupRun %s has no artifact location yet", backupRun.Name)
+		return nil, &restoreWaitError{err: fmt.Errorf("backupRun %s has no artifact location yet", backupRun.Name)}
 	}
 
 	database := &postgresv1alpha1.Database{}
 	if err := r.Get(ctx, types.NamespacedName{Name: restore.Spec.DatabaseRef.Name, Namespace: restore.Namespace}, database); err != nil {
-		return nil, fmt.Errorf("failed to get database %s: %w", restore.Spec.DatabaseRef.Name, err)
+		return nil, waitOnNotFound(fmt.Errorf("failed to get database %s: %w", restore.Spec.DatabaseRef.Name, err))
+	}
+	// The Job restores into spec.clusterRef: a Database of another Cluster
+	// would only lend its name, and pg_restore --clean would replace the
+	// database of that name on this Cluster.
+	if database.Spec.ClusterRef.Name != restore.Spec.ClusterRef.Name {
+		return nil, &restoreSpecError{err: fmt.Errorf("database %s is a Database of Cluster %q, not of Cluster %q that this Restore restores into: "+
+			"set databaseRef to a Database of Cluster %q, or clusterRef to %q",
+			database.Name, database.Spec.ClusterRef.Name, restore.Spec.ClusterRef.Name,
+			restore.Spec.ClusterRef.Name, database.Spec.ClusterRef.Name)}
+	}
+	if err := databaseManagedOn(database, cluster); err != nil {
+		return nil, err
 	}
 
 	clusterSecretName := cluster.Name + "-credentials"
@@ -244,7 +284,7 @@ echo "Restore complete"
 				{Name: envPGPort, Value: fmt.Sprintf("%d", pgPort)},
 				// Passed via env rather than interpolated into the script so the
 				// name never needs shell quoting.
-				{Name: envPGDatabase, Value: database.PostgresName()},
+				{Name: envPGDatabase, Value: database.Status.DatabaseName},
 			}, jobTLSEnv(clusterSecretName)...),
 			VolumeMounts: []corev1.VolumeMount{
 				{Name: restoreVolumeName, MountPath: restoreVolumeMount},
@@ -360,6 +400,86 @@ func (r *RestoreReconciler) markFailed(ctx context.Context, restore *postgresv1a
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
+}
+
+// restoreWaitTimeout is how long a logical Restore waits for what it
+// restores from or into to be ready (a BackupRun still running, a Database
+// created with it that has not created its database yet) before it fails.
+// It is bounded, so a Restore never starts long after it was created.
+var restoreWaitTimeout = 15 * time.Minute
+
+// restoreWaitError is a reason to wait (and requeue) rather than fail: the
+// object it names may still appear or become ready.
+type restoreWaitError struct{ err error }
+
+func (e *restoreWaitError) Error() string { return e.err.Error() }
+func (e *restoreWaitError) Unwrap() error { return e.err }
+
+// waitOnNotFound makes a NotFound error from getting what the Restore
+// references a reason to wait: it may have been created with the Restore and
+// not be in the cache yet.
+func waitOnNotFound(err error) error {
+	if apierrors.IsNotFound(err) {
+		return &restoreWaitError{err: err}
+	}
+	return err
+}
+
+// restoreSpecError is a Restore that cannot work as written.
+type restoreSpecError struct{ err error }
+
+func (e *restoreSpecError) Error() string { return e.err.Error() }
+
+func isRestoreSpecError(err error) bool {
+	var s *restoreSpecError
+	return errors.As(err, &s)
+}
+
+// markWaiting keeps a Restore Pending with the reason it waits, and checks
+// again shortly.
+func (r *RestoreReconciler) markWaiting(ctx context.Context, restore *postgresv1alpha1.Restore, cause error) (ctrl.Result, error) {
+	changed := restore.Status.Phase != postgresv1alpha1.RestorePhasePending
+	restore.Status.Phase = postgresv1alpha1.RestorePhasePending
+	if meta.SetStatusCondition(&restore.Status.Conditions, metav1.Condition{
+		Type:               ConditionTypeAvailable,
+		Status:             metav1.ConditionFalse,
+		Reason:             "Waiting",
+		Message:            fmt.Sprintf("%s (waiting up to %s from creation)", cause.Error(), restoreWaitTimeout),
+		ObservedGeneration: restore.Generation,
+	}) || changed {
+		if err := r.Status().Update(ctx, restore); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+}
+
+// databaseManagedOn returns an error unless database manages its PostgreSQL
+// database on cluster: it recorded creating (or adopting) the database of
+// its name on this very Cluster and is not being deleted. pg_restore --clean
+// runs as the Cluster's superuser, so a Database that only names a database
+// (one pgop refused to manage, DatabaseNotManaged, or the duplicate of an
+// older Database) must not lend that name to a Restore.
+//
+// A Database that has not recorded its database yet (just created with the
+// Restore, or upgraded from a pgop that did not record the Cluster) is a
+// reason to wait; one that recorded another database or Cluster is not.
+func databaseManagedOn(database *postgresv1alpha1.Database, cluster *postgresv1alpha1.Cluster) error {
+	switch {
+	case !database.DeletionTimestamp.IsZero():
+		return &restoreSpecError{err: fmt.Errorf("database %s is being deleted", database.Name)}
+	case database.Status.DatabaseName == "" ||
+		(database.Status.DatabaseName == database.PostgresName() && database.Status.ClusterUID == ""):
+		return &restoreWaitError{err: fmt.Errorf("database %s has not created PostgreSQL database %q on Cluster %q yet "+
+			"(see its Available condition)", database.Name, database.PostgresName(), cluster.Name)}
+	case database.Status.DatabaseName != database.PostgresName() ||
+		database.Status.ClusterUID != string(cluster.UID):
+		return &restoreSpecError{err: fmt.Errorf("database %s does not manage PostgreSQL database %q on Cluster %q (see its Available condition): "+
+			"a logical Restore only restores into a database its Database created or adopted on that Cluster; "+
+			"set databaseRef to a Database that manages its database on that Cluster",
+			database.Name, database.PostgresName(), cluster.Name)}
+	}
+	return nil
 }
 
 // --- shared helpers ---

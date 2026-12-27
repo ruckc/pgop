@@ -125,6 +125,39 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
+## Unreleased: a logical Restore only into a Database of its Cluster
+
+- A logical Restore whose `databaseRef` is a Database of another Cluster than
+  its `clusterRef` now fails without starting a Job. Before, it ran
+  `pg_restore --clean` against the database **of that name on `clusterRef`**,
+  replacing it, whichever Cluster the Database belonged to.
+- It also needs a Database that manages its PostgreSQL database on
+  `clusterRef`. One recorded on an earlier Cluster of the same name, or being
+  deleted, fails at once. One that has not recorded its database yet (created
+  with the Restore, or upgraded from an older pgop and not reconciled since)
+  is waited for, as are a BackupRun still running and referenced objects not
+  found yet: the Restore stays `Pending` for up to 15 minutes from its
+  creation, then fails. A Database pgop refuses (`DatabaseNotManaged`, a
+  duplicate `databaseName`) never qualifies.
+- A logical Restore that failed before its Job was created now stays failed.
+  Before, any later reconcile (a resync, an operator restart) built the Job
+  again, so an old Restore could run `pg_restore --clean` long after, once
+  what stopped it had changed. To retry, create a new Restore. An API error
+  no longer fails a Restore; it is retried.
+- A Role or Database that creates its PostgreSQL role or database now saves
+  that record in its status right away. Before, a failed status write at the
+  end of that first reconcile left the new object unrecorded, and every later
+  reconcile reported `RoleNotManaged` or `DatabaseNotManaged` ("already exists
+  and this resource did not create it") until it was listed in the Cluster's
+  `rolePolicy.adoptableRoles` or `adoptableDatabases`. **A Role or Database
+  already stuck that way stays stuck after the upgrade**: list it in
+  `adoptableRoles` / `adoptableDatabases` (check first that the object is
+  the one pgop created for it), let it reconcile, then remove the entry.
+  Even now, an operator crash in the instant between `CREATE DATABASE` and
+  saving the record can leave a new database unrecorded, with the same
+  remedy.
+- No pod template changes: nothing restarts on install.
+
 ## Unreleased: a Database's owner must be a Role of its Cluster
 
 - A Database whose `spec.owner` names a Role of **another** Cluster is now
