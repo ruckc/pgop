@@ -1,0 +1,485 @@
+{
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "golden-physical-backup",
+      "app.kubernetes.io/managed-by": "pgop",
+      "app.kubernetes.io/name": "postgresql"
+    }
+  },
+  "spec": {
+    "volumes": [
+      {
+        "name": "pg-socket",
+        "emptyDir": {}
+      },
+      {
+        "name": "tmp",
+        "emptyDir": {}
+      },
+      {
+        "name": "pgbackrest-tls",
+        "secret": {
+          "secretName": "golden-physical-backup-pgbackrest-tls",
+          "items": [
+            {
+              "key": "tls.crt",
+              "path": "tls.crt"
+            },
+            {
+              "key": "tls.key",
+              "path": "tls.key"
+            },
+            {
+              "key": "ca.crt",
+              "path": "ca.crt"
+            }
+          ],
+          "defaultMode": 416
+        }
+      },
+      {
+        "name": "s3-ca",
+        "secret": {
+          "secretName": "s3-ca",
+          "items": [
+            {
+              "key": "ca.crt",
+              "path": "ca.crt"
+            }
+          ],
+          "defaultMode": 292
+        }
+      }
+    ],
+    "initContainers": [
+      {
+        "name": "data-layout-check",
+        "image": "ghcr.io/ruckc/pgop-postgres:18-2.60.1",
+        "command": [
+          "/bin/sh",
+          "-c",
+          "if ! [ -r \"$DATA_DIR\" ] || ! [ -x \"$DATA_DIR\" ]; then\n  echo \"pgop: cannot read the data volume $DATA_DIR as $(id -u):$(id -g); the volume must be readable and writable for the pod's group (fsGroup) or for everyone\" \u003e\u00262\n  exit 1\nfi\nfor other in $OTHER_DIRS; do\n  if [ -d \"$other\" ] \u0026\u0026 ! [ -x \"$other\" ]; then\n    echo \"pgop: cannot look into $other as $(id -u):$(id -g), where the volume may hold a PostgreSQL data directory in another layout; refusing to start\" \u003e\u00262\n    exit 1\n  fi\n  if [ -e \"$other/PG_VERSION\" ]; then\n    echo \"pgop: the volume holds a PostgreSQL data directory in $other, but this Cluster uses $PGDATA; refusing to start so no empty database is created next to it.\" \u003e\u00262\n    echo \"pgop: the data layout recorded for this Cluster (or the PostgreSQL major version) does not match its volume; see the pgop documentation on data layouts\" \u003e\u00262\n    exit 1\n  fi\ndone"
+        ],
+        "env": [
+          {
+            "name": "DATA_DIR",
+            "value": "/var/lib/postgresql"
+          },
+          {
+            "name": "PGDATA",
+            "value": "/var/lib/postgresql/18/docker"
+          },
+          {
+            "name": "OTHER_DIRS",
+            "value": "/var/lib/postgresql/pgdata"
+          }
+        ],
+        "resources": {},
+        "volumeMounts": [
+          {
+            "name": "data",
+            "readOnly": true,
+            "mountPath": "/var/lib/postgresql"
+          }
+        ],
+        "terminationMessagePath": "/dev/termination-log",
+        "terminationMessagePolicy": "File",
+        "imagePullPolicy": "IfNotPresent",
+        "securityContext": {
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "runAsNonRoot": true,
+          "readOnlyRootFilesystem": true,
+          "allowPrivilegeEscalation": false
+        }
+      }
+    ],
+    "containers": [
+      {
+        "name": "postgresql",
+        "image": "ghcr.io/ruckc/pgop-postgres:18-2.60.1",
+        "args": [
+          "postgres",
+          "-c",
+          "archive_mode=on",
+          "-c",
+          "archive_command=out=$(/usr/bin/pgbackrest --stanza=main archive-push \"%p\" 2\u003e\u00261); rc=$?; printf '%%s\\n' \"$out\" \u003e\u00262; case \"$out\" in *\"dropped WAL file\"*) printf '%%s %%s\\n' \"$(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ)\" \"%f\" \u003e\u003e \"$PGDATA/pgop-wal-dropped\";; esac; exit $rc"
+        ],
+        "ports": [
+          {
+            "name": "postgresql",
+            "containerPort": 5432,
+            "protocol": "TCP"
+          }
+        ],
+        "env": [
+          {
+            "name": "POSTGRES_USER",
+            "valueFrom": {
+              "secretKeyRef": {
+                "name": "golden-physical-backup-credentials",
+                "key": "username"
+              }
+            }
+          },
+          {
+            "name": "POSTGRES_PASSWORD",
+            "valueFrom": {
+              "secretKeyRef": {
+                "name": "golden-physical-backup-credentials",
+                "key": "password"
+              }
+            }
+          },
+          {
+            "name": "PGDATA",
+            "value": "/var/lib/postgresql/18/docker"
+          },
+          {
+            "name": "PGBACKREST_STANZA",
+            "value": "main"
+          },
+          {
+            "name": "PGBACKREST_REPO1_TYPE",
+            "value": "s3"
+          },
+          {
+            "name": "PGBACKREST_REPO1_PATH",
+            "value": "/pg/golden-physical-backup"
+          },
+          {
+            "name": "PGBACKREST_REPO1_S3_BUCKET",
+            "value": "bucket"
+          },
+          {
+            "name": "PGBACKREST_REPO1_S3_REGION",
+            "value": "eu-central-1"
+          },
+          {
+            "name": "PGBACKREST_REPO1_S3_ENDPOINT",
+            "value": "s3.example.com"
+          },
+          {
+            "name": "PGBACKREST_REPO1_STORAGE_PORT",
+            "value": "9443"
+          },
+          {
+            "name": "PGBACKREST_REPO1_S3_URI_STYLE",
+            "value": "path"
+          },
+          {
+            "name": "PGBACKREST_REPO1_S3_KEY",
+            "valueFrom": {
+              "secretKeyRef": {
+                "name": "s3-creds",
+                "key": "AWS_ACCESS_KEY_ID"
+              }
+            }
+          },
+          {
+            "name": "PGBACKREST_REPO1_S3_KEY_SECRET",
+            "valueFrom": {
+              "secretKeyRef": {
+                "name": "s3-creds",
+                "key": "AWS_SECRET_ACCESS_KEY"
+              }
+            }
+          },
+          {
+            "name": "PGBACKREST_REPO1_STORAGE_CA_FILE",
+            "value": "/etc/pgop/s3-ca/ca.crt"
+          },
+          {
+            "name": "PGBACKREST_PG1_PATH",
+            "value": "/var/lib/postgresql/18/docker"
+          },
+          {
+            "name": "PGBACKREST_PG1_PORT",
+            "value": "5432"
+          },
+          {
+            "name": "PGBACKREST_PG1_SOCKET_PATH",
+            "value": "/var/run/postgresql"
+          },
+          {
+            "name": "PGBACKREST_PG1_USER",
+            "value": "pgop_operator"
+          },
+          {
+            "name": "PGBACKREST_LOG_LEVEL_CONSOLE",
+            "value": "info"
+          },
+          {
+            "name": "PGBACKREST_LOG_LEVEL_FILE",
+            "value": "off"
+          },
+          {
+            "name": "PGBACKREST_ARCHIVE_PUSH_QUEUE_MAX",
+            "value": "268435456"
+          }
+        ],
+        "resources": {},
+        "volumeMounts": [
+          {
+            "name": "data",
+            "mountPath": "/var/lib/postgresql"
+          },
+          {
+            "name": "pg-socket",
+            "mountPath": "/var/run/postgresql"
+          },
+          {
+            "name": "tmp",
+            "mountPath": "/tmp"
+          },
+          {
+            "name": "s3-ca",
+            "readOnly": true,
+            "mountPath": "/etc/pgop/s3-ca"
+          }
+        ],
+        "livenessProbe": {
+          "exec": {
+            "command": [
+              "pg_isready",
+              "-U",
+              "pgop_operator"
+            ]
+          },
+          "timeoutSeconds": 5,
+          "periodSeconds": 10,
+          "successThreshold": 1,
+          "failureThreshold": 6
+        },
+        "readinessProbe": {
+          "exec": {
+            "command": [
+              "pg_isready",
+              "-U",
+              "pgop_operator"
+            ]
+          },
+          "timeoutSeconds": 5,
+          "periodSeconds": 10,
+          "successThreshold": 1,
+          "failureThreshold": 3
+        },
+        "startupProbe": {
+          "exec": {
+            "command": [
+              "pg_isready",
+              "-U",
+              "pgop_operator"
+            ]
+          },
+          "timeoutSeconds": 5,
+          "periodSeconds": 5,
+          "successThreshold": 1,
+          "failureThreshold": 360
+        },
+        "lifecycle": {
+          "postStart": {
+            "exec": {
+              "command": [
+                "sh",
+                "-c",
+                "if [ -e \"$PGDATA/standby.signal\" ] || [ -e \"$PGDATA/recovery.signal\" ]; then exit 0; fi\ntries=0\nwhile :; do\nuntil pg_isready -q -U \"$POSTGRES_USER\" -d postgres 2\u003e/dev/null; do sleep 1; done\nif [ \"$(psql -X -U \"$POSTGRES_USER\" -d postgres -tAc 'SELECT pg_is_in_recovery()')\" != f ]; then exit 0; fi\ncase \"$(psql -X -V)\" in\n*\") 9.\"* | *\") 1\"[0-4]\".\"*)\n\tpw=$(printf '%sx' \"$POSTGRES_PASSWORD\" | sed \"s/'/''/g\"); pw=${pw%x}\n\tuser=$(printf '%sx' \"$POSTGRES_USER\" | sed 's/\"/\"\"/g'); user=${user%x}\n\tprintf '%s\\n' \"SET log_statement = 'none';\" \"SET log_min_duration_statement = -1;\" \\\n\t\t\"SET log_min_error_statement = 'panic';\" \"ALTER ROLE \\\"$user\\\" WITH PASSWORD '$pw';\" |\n\t\tpsql -X -q -v ON_ERROR_STOP=1 -U \"$POSTGRES_USER\" -d postgres\n\t;;\n*)\n\tpsql -X -q -v ON_ERROR_STOP=1 -U \"$POSTGRES_USER\" -d postgres \u003c\u003c'SQL'\nSET log_statement = 'none';\nSET log_min_duration_statement = -1;\nSET log_min_error_statement = 'panic';\n\\getenv pgop_password POSTGRES_PASSWORD\n\\getenv pgop_user POSTGRES_USER\nALTER ROLE :\"pgop_user\" WITH PASSWORD :'pgop_password';\nSQL\n\t;;\nesac \u0026\u0026 exit 0\ntries=$((tries + 1))\n[ \"$tries\" -lt 30 ] || exit 1\nsleep 1\ndone\n"
+              ]
+            }
+          }
+        },
+        "terminationMessagePath": "/dev/termination-log",
+        "terminationMessagePolicy": "File",
+        "imagePullPolicy": "IfNotPresent",
+        "securityContext": {
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "runAsNonRoot": true,
+          "readOnlyRootFilesystem": true,
+          "allowPrivilegeEscalation": false
+        }
+      },
+      {
+        "name": "pgbackrest",
+        "image": "ghcr.io/ruckc/pgop-postgres:18-2.60.1",
+        "command": [
+          "/bin/sh",
+          "-c",
+          "set -u\ntls=\"/etc/pgop/pgbackrest-tls\"\npid=\"\"\ncerts() { cat \"$tls/tls.crt\" \"$tls/tls.key\" \"$tls/ca.crt\" 2\u003e/dev/null | cksum; }\nstart() {\n  loaded=\"$(certs)\"\n  /usr/bin/pgbackrest server \u0026\n  pid=$!\n  echo \"pgop: pgBackRest TLS server started\"\n}\nstop() {\n  [ -n \"$pid\" ] \u0026\u0026 kill \"$pid\" 2\u003e/dev/null \u0026\u0026 wait \"$pid\" 2\u003e/dev/null\n  exit 0\n}\ntrap stop TERM INT\nstart\nstanza=\"\"\nwhile :; do\n  sleep 10 \u0026\n  wait $!\n  if ! kill -0 \"$pid\" 2\u003e/dev/null; then\n    echo \"pgop: pgBackRest TLS server exited; restarting it\"\n    start\n  elif [ \"$(certs)\" != \"$loaded\" ]; then\n    echo \"pgop: TLS certificates changed; restarting the pgBackRest TLS server\"\n    kill \"$pid\" 2\u003e/dev/null; wait \"$pid\" 2\u003e/dev/null\n    start\n  fi\n  if [ -z \"$stanza\" ] \u0026\u0026 pg_isready -q -h \"$PGBACKREST_PG1_SOCKET_PATH\" -p \"$PGBACKREST_PG1_PORT\" -U \"$PGBACKREST_PG1_USER\" -d postgres; then\n    recovery=\"$(psql -h \"$PGBACKREST_PG1_SOCKET_PATH\" -p \"$PGBACKREST_PG1_PORT\" -U \"$PGBACKREST_PG1_USER\" -d postgres -tAc 'SELECT pg_is_in_recovery()' 2\u003e/dev/null)\"\n    if [ \"$recovery\" = f ]; then\n      if /usr/bin/pgbackrest stanza-create; then\n        stanza=done\n      else\n        echo \"pgop: stanza-create failed; retrying\"\n      fi\n    fi\n  fi\ndone\n"
+        ],
+        "ports": [
+          {
+            "name": "pgbackrest",
+            "containerPort": 8432,
+            "protocol": "TCP"
+          }
+        ],
+        "env": [
+          {
+            "name": "PGBACKREST_STANZA",
+            "value": "main"
+          },
+          {
+            "name": "PGBACKREST_REPO1_TYPE",
+            "value": "s3"
+          },
+          {
+            "name": "PGBACKREST_REPO1_PATH",
+            "value": "/pg/golden-physical-backup"
+          },
+          {
+            "name": "PGBACKREST_REPO1_S3_BUCKET",
+            "value": "bucket"
+          },
+          {
+            "name": "PGBACKREST_REPO1_S3_REGION",
+            "value": "eu-central-1"
+          },
+          {
+            "name": "PGBACKREST_REPO1_S3_ENDPOINT",
+            "value": "s3.example.com"
+          },
+          {
+            "name": "PGBACKREST_REPO1_STORAGE_PORT",
+            "value": "9443"
+          },
+          {
+            "name": "PGBACKREST_REPO1_S3_URI_STYLE",
+            "value": "path"
+          },
+          {
+            "name": "PGBACKREST_REPO1_S3_KEY",
+            "valueFrom": {
+              "secretKeyRef": {
+                "name": "s3-creds",
+                "key": "AWS_ACCESS_KEY_ID"
+              }
+            }
+          },
+          {
+            "name": "PGBACKREST_REPO1_S3_KEY_SECRET",
+            "valueFrom": {
+              "secretKeyRef": {
+                "name": "s3-creds",
+                "key": "AWS_SECRET_ACCESS_KEY"
+              }
+            }
+          },
+          {
+            "name": "PGBACKREST_REPO1_STORAGE_CA_FILE",
+            "value": "/etc/pgop/s3-ca/ca.crt"
+          },
+          {
+            "name": "PGBACKREST_PG1_PATH",
+            "value": "/var/lib/postgresql/18/docker"
+          },
+          {
+            "name": "PGBACKREST_PG1_PORT",
+            "value": "5432"
+          },
+          {
+            "name": "PGBACKREST_PG1_SOCKET_PATH",
+            "value": "/var/run/postgresql"
+          },
+          {
+            "name": "PGBACKREST_PG1_USER",
+            "value": "pgop_operator"
+          },
+          {
+            "name": "PGBACKREST_LOG_LEVEL_CONSOLE",
+            "value": "info"
+          },
+          {
+            "name": "PGBACKREST_LOG_LEVEL_FILE",
+            "value": "off"
+          },
+          {
+            "name": "PGBACKREST_ARCHIVE_PUSH_QUEUE_MAX",
+            "value": "268435456"
+          },
+          {
+            "name": "PGBACKREST_TLS_SERVER_ADDRESS",
+            "value": "*"
+          },
+          {
+            "name": "PGBACKREST_TLS_SERVER_PORT",
+            "value": "8432"
+          },
+          {
+            "name": "PGBACKREST_TLS_SERVER_CERT_FILE",
+            "value": "/etc/pgop/pgbackrest-tls/tls.crt"
+          },
+          {
+            "name": "PGBACKREST_TLS_SERVER_KEY_FILE",
+            "value": "/etc/pgop/pgbackrest-tls/tls.key"
+          },
+          {
+            "name": "PGBACKREST_TLS_SERVER_CA_FILE",
+            "value": "/etc/pgop/pgbackrest-tls/ca.crt"
+          },
+          {
+            "name": "PGBACKREST_TLS_SERVER_AUTH",
+            "value": "pgop-pgbackrest-client=main"
+          }
+        ],
+        "resources": {},
+        "volumeMounts": [
+          {
+            "name": "data",
+            "mountPath": "/var/lib/postgresql"
+          },
+          {
+            "name": "pg-socket",
+            "mountPath": "/var/run/postgresql"
+          },
+          {
+            "name": "tmp",
+            "mountPath": "/tmp"
+          },
+          {
+            "name": "pgbackrest-tls",
+            "readOnly": true,
+            "mountPath": "/etc/pgop/pgbackrest-tls"
+          },
+          {
+            "name": "s3-ca",
+            "readOnly": true,
+            "mountPath": "/etc/pgop/s3-ca"
+          }
+        ],
+        "terminationMessagePath": "/dev/termination-log",
+        "terminationMessagePolicy": "File",
+        "imagePullPolicy": "IfNotPresent",
+        "securityContext": {
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "runAsNonRoot": true,
+          "readOnlyRootFilesystem": true,
+          "allowPrivilegeEscalation": false
+        }
+      }
+    ],
+    "restartPolicy": "Always",
+    "terminationGracePeriodSeconds": 30,
+    "dnsPolicy": "ClusterFirst",
+    "automountServiceAccountToken": false,
+    "securityContext": {
+      "runAsUser": 999,
+      "runAsGroup": 999,
+      "fsGroup": 999,
+      "seccompProfile": {
+        "type": "RuntimeDefault"
+      }
+    },
+    "schedulerName": "default-scheduler"
+  }
+}
