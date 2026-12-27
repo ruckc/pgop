@@ -29,6 +29,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -187,6 +188,36 @@ var _ = Describe("Restore Controller", func() {
 		job := &batchv1.Job{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: restore.Name + "-restore", Namespace: RestoreNamespace}, job)).To(Succeed())
 		Expect(job.Spec.Template.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{Name: envPGDatabase, Value: testPGDatabaseName}))
+	})
+
+	It("should fail a logical restore into a Database of another Cluster, without a Job", func() {
+		runName := newBackupRun(suffix)
+		liveCluster, otherCluster := "live-"+suffix, "rehearsal-"+suffix
+		newCluster(liveCluster)
+		newCluster(otherCluster)
+		newDatabase("db-"+suffix, otherCluster)
+
+		restore := &postgresv1alpha1.Restore{
+			ObjectMeta: metav1.ObjectMeta{Name: "restore-" + suffix, Namespace: RestoreNamespace},
+			Spec: postgresv1alpha1.RestoreSpec{
+				Type:         postgresv1alpha1.BackupTypeLogical,
+				BackupRunRef: postgresv1alpha1.ClusterReference{Name: runName},
+				ClusterRef:   postgresv1alpha1.ClusterReference{Name: liveCluster},
+				DatabaseRef:  &postgresv1alpha1.ClusterReference{Name: "db-" + suffix},
+			},
+		}
+		Expect(k8sClient.Create(ctx, restore)).To(Succeed())
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{
+			NamespacedName: types.NamespacedName{Name: restore.Name, Namespace: RestoreNamespace},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: restore.Name, Namespace: RestoreNamespace}, restore)).To(Succeed())
+		Expect(restore.Status.Phase).To(Equal(postgresv1alpha1.RestorePhaseFailed))
+		Expect(meta.FindStatusCondition(restore.Status.Conditions, ConditionTypeAvailable).Message).To(ContainSubstring("is a Database of Cluster"))
+		err = k8sClient.Get(ctx, types.NamespacedName{Name: restore.Name + "-restore", Namespace: RestoreNamespace}, &batchv1.Job{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	})
 
 	It("should fail a logical restore that omits databaseRef", func() {

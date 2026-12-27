@@ -195,15 +195,10 @@ func (r *RoleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	// it in the meantime, CREATE fails instead of pgop altering their role.
 	opts.CreateOnly = createOnly
 
-	if err := createOrAlterRole(ctx, pgClient, pgName, opts); err != nil {
+	if err := r.createAndRecordRole(ctx, pgClient, role, cluster, pgName, opts); err != nil {
 		log.Error(err, "Failed to create/update role")
 		return r.updateStatus(ctx, role, role.Status.SecretName, err)
 	}
-	// The settings ledger only counts for the role it was written for.
-	clearStaleRoleSettings(role, pgName, string(cluster.UID))
-	// Record the PostgreSQL name that now exists so deletion drops exactly it.
-	role.Status.RoleName = pgName
-	role.Status.ClusterUID = string(cluster.UID)
 
 	// Write the credentials Secret after PostgreSQL accepted the password: if
 	// the write fails, the next reconcile sets the password again (or, for a
@@ -1001,4 +996,26 @@ func (r *RoleReconciler) rolesForDatabase(ctx context.Context, obj client.Object
 		}
 	}
 	return requests
+}
+
+// createAndRecordRole creates or alters the PostgreSQL role pgName and
+// records it in the Role's status (saved at once when new: see
+// recordCreated), so deletion drops exactly it.
+func (r *RoleReconciler) createAndRecordRole(ctx context.Context, pgClient *postgres.Client, role *postgresv1alpha1.Role,
+	cluster *postgresv1alpha1.Cluster, pgName string, opts postgres.RoleOptions) error {
+	if err := createOrAlterRole(ctx, pgClient, pgName, opts); err != nil {
+		return err
+	}
+	// The settings ledger only counts for the role it was written for.
+	clearStaleRoleSettings(role, pgName, string(cluster.UID))
+	if role.Status.RoleName != pgName || role.Status.ClusterUID != string(cluster.UID) {
+		// On failure the status write at the end of the reconcile tries
+		// again; stopping here would leave the role unrecorded for sure.
+		if err := recordCreated(ctx, r.Status(), role, "roleName", pgName, string(cluster.UID)); err != nil {
+			logf.FromContext(ctx).Error(err, "Failed to save the record of the new role; retrying with the status", "role", pgName)
+		}
+	}
+	role.Status.RoleName = pgName
+	role.Status.ClusterUID = string(cluster.UID)
+	return nil
 }

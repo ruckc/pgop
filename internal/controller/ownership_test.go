@@ -239,13 +239,41 @@ var _ = Describe("Ownership of PostgreSQL roles and databases", func() {
 		}
 		ensure := func(f *fakeOwnershipClient, db *postgresv1alpha1.Database, policy *postgresv1alpha1.RolePolicySpec, owner string) error {
 			return ensureDatabase(ctx, f, db, testCluster(policy), testSigner, grantTestRole, owner,
-				db.Status.DatabaseName == grantTestRole)
+				db.Status.DatabaseName == grantTestRole, nil)
 		}
 
 		It("creates and marks a missing database", func() {
 			f := &fakeOwnershipClient{databases: map[string]string{}}
 			db := newDB("")
 			Expect(ensure(f, db, nil, "owner")).To(Succeed())
+			Expect(f.calls).To(Equal([]string{createAppDB, "comment app " + myDBMarker}))
+			Expect(db.Status.DatabaseName).To(Equal(grantTestRole))
+		})
+
+		It("saves the record of a database it created before marking it, and only then", func() {
+			f := &fakeOwnershipClient{databases: map[string]string{}}
+			db := newDB("")
+			var saved []string
+			record := func(context.Context) error {
+				saved = append(saved, db.Status.DatabaseName)
+				Expect(f.calls).To(Equal([]string{createAppDB}), "recorded before the COMMENT")
+				return nil
+			}
+			Expect(ensureDatabase(ctx, f, db, testCluster(nil), testSigner, grantTestRole, "owner", false, record)).To(Succeed())
+			Expect(saved).To(Equal([]string{grantTestRole}))
+
+			saved = nil
+			f = &fakeOwnershipClient{databases: map[string]string{grantTestRole: myDBMarker}}
+			Expect(ensureDatabase(ctx, f, newDB(grantTestRole), testCluster(nil), testSigner, grantTestRole, "owner", true,
+				func(context.Context) error { saved = append(saved, "again"); return nil })).To(Succeed())
+			Expect(saved).To(BeEmpty())
+		})
+
+		It("carries on when the record cannot be saved (the status write at the end tries again)", func() {
+			f := &fakeOwnershipClient{databases: map[string]string{}}
+			db := newDB("")
+			Expect(ensureDatabase(ctx, f, db, testCluster(nil), testSigner, grantTestRole, "owner", false,
+				func(context.Context) error { return errors.New("unavailable") })).To(Succeed())
 			Expect(f.calls).To(Equal([]string{createAppDB, "comment app " + myDBMarker}))
 			Expect(db.Status.DatabaseName).To(Equal(grantTestRole))
 		})

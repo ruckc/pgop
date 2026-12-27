@@ -125,6 +125,20 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
+## Unreleased: a logical Restore only into a Database of its Cluster
+
+- A logical Restore whose `databaseRef` is a Database of another Cluster than
+  its `clusterRef` now fails without starting a Job. Before, it ran
+  `pg_restore --clean` against the database **of that name on `clusterRef`**,
+  replacing it, whichever Cluster the Database belonged to.
+- A Role or Database that creates its PostgreSQL role or database now saves
+  that record in its status right away. Before, a failed status write at the
+  end of that first reconcile left the new object unrecorded, and every later
+  reconcile reported `RoleNotManaged` or `DatabaseNotManaged` ("already exists
+  and this resource did not create it") until it was listed in the Cluster's
+  `rolePolicy.adoptableRoles` or `adoptableDatabases`.
+- No pod template changes: nothing restarts on install.
+
 ## Unreleased: no ServiceAccount token in database pods
 
 - The password-sync `postStart` hook retries when PostgreSQL goes away while

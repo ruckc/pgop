@@ -830,7 +830,7 @@ spec:
     name: string             # the destination and credentials
   clusterRef:                # Required: the target Cluster. physical: must be the
     name: string             # Backup's clusterRef; logical: may be another Cluster
-  databaseRef:               # logical: the target Database resource (required)
+  databaseRef:               # logical: the target Database resource (required), a Database of clusterRef
     name: string
   targetTime: string         # physical: RFC 3339 point-in-time target (second precision);
                              # unset restores the BackupRun's backup to consistency

@@ -187,6 +187,15 @@ func (r *RestoreReconciler) buildLogicalRestoreJob(
 	if err := r.Get(ctx, types.NamespacedName{Name: restore.Spec.DatabaseRef.Name, Namespace: restore.Namespace}, database); err != nil {
 		return nil, fmt.Errorf("failed to get database %s: %w", restore.Spec.DatabaseRef.Name, err)
 	}
+	// The Job restores into spec.clusterRef: a Database of another Cluster
+	// would only lend its name, and pg_restore --clean would replace the
+	// database of that name on this Cluster.
+	if database.Spec.ClusterRef.Name != restore.Spec.ClusterRef.Name {
+		return nil, fmt.Errorf("database %s is a Database of Cluster %q, not of Cluster %q that this Restore restores into: "+
+			"set databaseRef to a Database of Cluster %q, or clusterRef to %q",
+			database.Name, database.Spec.ClusterRef.Name, restore.Spec.ClusterRef.Name,
+			restore.Spec.ClusterRef.Name, database.Spec.ClusterRef.Name)
+	}
 
 	clusterSecretName := cluster.Name + "-credentials"
 	pgPort := cluster.Spec.Port
