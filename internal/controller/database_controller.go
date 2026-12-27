@@ -52,6 +52,9 @@ const (
 type DatabaseReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// APIReader reads the Database uncached when the record of a database
+	// pgop just created cannot be saved on a stale copy (recordCreated).
+	APIReader client.Reader
 }
 
 // statusSaver returns the saver the grant reconcilers record their intended
@@ -168,7 +171,8 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	if err := ensureDatabase(ctx, adminClient, database, cluster, signer, pgName, ownerPGName, recorded,
 		func(ctx context.Context) error {
-			return recordCreated(ctx, r.Status(), database, "databaseName", pgName, string(cluster.UID))
+			return recordCreated(ctx, r.Status(), r.APIReader, database,
+				statusRecord{nameField: "databaseName", name: pgName, clusterUID: string(cluster.UID)})
 		}); err != nil {
 		log.Error(err, "Failed to create database")
 		return r.updateStatus(ctx, database, false, nil, err)
@@ -486,6 +490,10 @@ func ensureDatabase(ctx context.Context, pg databaseOwnershipClient, database *p
 	if !recorded && record != nil {
 		// On failure the status write at the end of the reconcile tries
 		// again; stopping here would leave the database unrecorded for sure.
+		// CREATE DATABASE cannot share a transaction with this write (nor
+		// with the COMMENT), so an operator crash right between the two
+		// still leaves an unrecorded database (DatabaseNotManaged, remedy:
+		// rolePolicy.adoptableDatabases); the window is this one call.
 		if err := record(ctx); err != nil {
 			logf.FromContext(ctx).Error(err, "Failed to save the record of the new database; retrying with the status", "database", pgName)
 		}

@@ -1011,7 +1011,11 @@ func (r *RoleReconciler) createAndRecordRole(ctx context.Context, pgClient *post
 	if role.Status.RoleName != pgName || role.Status.ClusterUID != string(cluster.UID) {
 		// On failure the status write at the end of the reconcile tries
 		// again; stopping here would leave the role unrecorded for sure.
-		if err := recordCreated(ctx, r.Status(), role, "roleName", pgName, string(cluster.UID)); err != nil {
+		// The settings ledger cleared above goes with the old record: kept
+		// on the server next to the new one, it would pass for this role's.
+		rec := statusRecord{nameField: "roleName", name: pgName, clusterUID: string(cluster.UID),
+			clear: []string{"managedSettings", "managedDatabaseSettings"}}
+		if err := recordCreated(ctx, r.Status(), r.APIReader, role, rec); err != nil {
 			logf.FromContext(ctx).Error(err, "Failed to save the record of the new role; retrying with the status", "role", pgName)
 		}
 	}

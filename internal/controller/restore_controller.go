@@ -106,6 +106,16 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 
+	// A logical Restore that failed before its Job was created stays failed:
+	// its spec cannot change, and building the Job again on a later
+	// reconcile (a resync, an operator restart) would run pg_restore --clean
+	// hours or months later, once whatever stopped it had changed. A retry
+	// is a new Restore.
+	if restore.Status.Phase == postgresv1alpha1.RestorePhaseFailed ||
+		restore.Status.Phase == postgresv1alpha1.RestorePhaseSucceeded {
+		return ctrl.Result{}, nil
+	}
+
 	// No Job yet: build and create it.
 	job, err := r.buildRestoreJob(ctx, restore)
 	if err != nil {
@@ -196,6 +206,9 @@ func (r *RestoreReconciler) buildLogicalRestoreJob(
 			database.Name, database.Spec.ClusterRef.Name, restore.Spec.ClusterRef.Name,
 			restore.Spec.ClusterRef.Name, database.Spec.ClusterRef.Name)
 	}
+	if err := databaseManagedOn(database, cluster); err != nil {
+		return nil, err
+	}
 
 	clusterSecretName := cluster.Name + "-credentials"
 	pgPort := cluster.Spec.Port
@@ -253,7 +266,7 @@ echo "Restore complete"
 				{Name: envPGPort, Value: fmt.Sprintf("%d", pgPort)},
 				// Passed via env rather than interpolated into the script so the
 				// name never needs shell quoting.
-				{Name: envPGDatabase, Value: database.PostgresName()},
+				{Name: envPGDatabase, Value: database.Status.DatabaseName},
 			}, jobTLSEnv(clusterSecretName)...),
 			VolumeMounts: []corev1.VolumeMount{
 				{Name: restoreVolumeName, MountPath: restoreVolumeMount},
@@ -369,6 +382,26 @@ func (r *RestoreReconciler) markFailed(ctx context.Context, restore *postgresv1a
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
+}
+
+// databaseManagedOn returns an error unless database manages its PostgreSQL
+// database on cluster: it recorded creating (or adopting) the database of
+// its name on this very Cluster and is not being deleted. pg_restore --clean
+// runs as the Cluster's superuser, so a Database that only names a database
+// (one pgop refused to manage, DatabaseNotManaged, or the duplicate of an
+// older Database) must not lend that name to a Restore.
+func databaseManagedOn(database *postgresv1alpha1.Database, cluster *postgresv1alpha1.Cluster) error {
+	switch {
+	case !database.DeletionTimestamp.IsZero():
+		return fmt.Errorf("database %s is being deleted", database.Name)
+	case database.Status.DatabaseName == "" || database.Status.DatabaseName != database.PostgresName() ||
+		database.Status.ClusterUID != string(cluster.UID):
+		return fmt.Errorf("database %s does not manage PostgreSQL database %q on Cluster %q (see its Available condition): "+
+			"a logical Restore only restores into a database its Database created or adopted on that Cluster; "+
+			"create a new Restore once the Database is Ready",
+			database.Name, database.PostgresName(), cluster.Name)
+	}
+	return nil
 }
 
 // --- shared helpers ---

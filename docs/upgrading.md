@@ -131,12 +131,27 @@ Keep them if you use them, or delete them as well.
   its `clusterRef` now fails without starting a Job. Before, it ran
   `pg_restore --clean` against the database **of that name on `clusterRef`**,
   replacing it, whichever Cluster the Database belonged to.
+- The same goes for a Database that does not manage its PostgreSQL database
+  on `clusterRef`: one pgop refused (`DatabaseNotManaged`, a duplicate
+  `databaseName`), one recorded on an earlier Cluster of the same name, or
+  one being deleted. A Database upgraded from an older pgop qualifies once it
+  has been reconciled by this version.
+- A logical Restore that fails before its Job is created now stays failed.
+  Before, any later reconcile (a resync, an operator restart) built the Job
+  again, so an old Restore could run `pg_restore --clean` long after, once
+  what stopped it had changed. To retry, create a new Restore.
 - A Role or Database that creates its PostgreSQL role or database now saves
   that record in its status right away. Before, a failed status write at the
   end of that first reconcile left the new object unrecorded, and every later
   reconcile reported `RoleNotManaged` or `DatabaseNotManaged` ("already exists
   and this resource did not create it") until it was listed in the Cluster's
-  `rolePolicy.adoptableRoles` or `adoptableDatabases`.
+  `rolePolicy.adoptableRoles` or `adoptableDatabases`. **A Role or Database
+  already stuck that way stays stuck after the upgrade**: list it in
+  `adoptableRoles` / `adoptableDatabases` (check first that the object is
+  the one pgop created for it), let it reconcile, then remove the entry.
+  Even now, an operator crash in the instant between `CREATE DATABASE` and
+  saving the record can leave a new database unrecorded, with the same
+  remedy.
 - No pod template changes: nothing restarts on install.
 
 ## Unreleased: no ServiceAccount token in database pods
