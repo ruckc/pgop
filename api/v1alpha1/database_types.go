@@ -309,9 +309,12 @@ type ExtensionGrantSpec struct {
 	// ALL. Only applied when the extension has a schema of its own: not
 	// public, not a system schema and not a schema listed in spec.schemas
 	// (grant on those in spec.schemas[].grants; reason
-	// ExtensionGrantNotAllowed). Granting CREATE lets the grantee write to
-	// the schema the extension's scripts run in, so later updates of the
-	// extension are refused (ExtensionSchemaNotAllowed).
+	// ExtensionGrantNotAllowed). An extension installed in such a schema
+	// whose scripts created one schema (pg_cron, installed in pg_catalog,
+	// creates cron) gets USAGE on that schema instead, and only USAGE.
+	// Granting CREATE lets the grantee write to the schema the extension's
+	// scripts run in, so later updates of the extension are refused
+	// (ExtensionSchemaNotAllowed).
 	// +optional
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=3
@@ -373,7 +376,8 @@ type ManagedExtensionGrant struct {
 	// sequences or functions (the extension's member objects of that kind).
 	Kind ExtensionObjectKind `json:"kind"`
 
-	// schema is the extension's schema, for kind schema.
+	// schema is the schema the grant is on, for kind schema: the
+	// extension's schema, or the schema its scripts created.
 	// +optional
 	Schema string `json:"schema,omitempty"`
 

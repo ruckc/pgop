@@ -125,7 +125,22 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
-## Unreleased: image pull policy and pull secrets
+## Unreleased: schema grants on pg_cron's schema
+
+- `extensions[].grants[].schema` of an extension installed in `public`, a
+  system schema or a schema `spec.schemas` lists, whose scripts created one
+  schema, now applies to that schema, `USAGE` only (pg_cron is installed in
+  `pg_catalog` and creates `cron`). Such grants were refused with
+  `ExtensionGrantNotAllowed` before. See
+  [Grants on extension objects](user-guide/databases.md#grants-on-extension-objects).
+- A recorded extension schema grant whose schema changed (an extension moved
+  with `ALTER EXTENSION ... SET SCHEMA`) is now revoked on the old schema;
+  before, it stayed granted there.
+- No CRD fields change (descriptions only). An earlier pgop refuses such
+  grants again: after a downgrade it revokes what it recorded on `cron` and
+  reports `ExtensionGrantNotAllowed` until the grant leaves the spec.
+
+## v1.10.0: image pull policy and pull secrets
 
 - New optional Cluster fields `imagePullPolicy` (`Always`, `IfNotPresent`,
   `Never`) and `imagePullSecrets`, for registries that need them on the pod

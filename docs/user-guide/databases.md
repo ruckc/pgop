@@ -1142,7 +1142,7 @@ pgop do it:
 
 | Field | Privileges | Applied to |
 |-------|------------|------------|
-| `schema` | `USAGE`, `CREATE`, `ALL` | the extension's own schema |
+| `schema` | `USAGE`, `CREATE`, `ALL` | the extension's own schema, or the schema its scripts created (`USAGE` only, see below) |
 | `tables` | `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `MAINTAIN` (PostgreSQL 17+), `ALL` (all but `MAINTAIN`) | the extension's plain and partitioned tables |
 | `sequences` | `USAGE`, `SELECT`, `UPDATE`, `ALL` | the extension's sequences |
 | `functions` | `EXECUTE` (or `ALL`) | the extension's SQL and PL/pgSQL functions and procedures that are not `SECURITY DEFINER` |
@@ -1188,7 +1188,45 @@ pgop do it:
 - `schema` grants are only applied on a schema of the extension's own: not
   `public`, not a system schema, and not a schema listed in `spec.schemas`
   (grant on those in [`schemas[].grants`](#schema-grants); reason
-  `ExtensionGrantNotAllowed`).
+  `ExtensionGrantNotAllowed`). An extension installed in such a schema whose
+  scripts created exactly one schema (a member of the extension, `pg_depend`
+  type `e`) gets its `schema` grants on that schema instead, **`USAGE`
+  only**; `CREATE` there is refused (`ExtensionGrantNotAllowed`), as the
+  extension's scripts create and replace objects in it as a superuser. With
+  no such schema, or several, the grant is refused. This applies to any
+  allowed extension of that shape, not only pg_cron.
+- **`USAGE` on a schema makes callable every function in it that `PUBLIC`
+  may execute**, C and `SECURITY DEFINER` functions included: the
+  `functions` rules above only limit what pgop grants `EXECUTE` on, not what
+  the extension's scripts left executable by `PUBLIC`. This was already so
+  for `USAGE` on an extension's own schema. Whether such an extension may be
+  used at all is the Cluster's `allowedExtensions` decision; grant `USAGE` to
+  the roles that need it, not to `PUBLIC`.
+- **pg_cron** is installed in `pg_catalog` and creates `cron`, so
+  `schema: [USAGE]` grants `USAGE` on `cron`, which is what pg_cron's own
+  documentation grants a role that schedules jobs:
+    - it may call `cron.schedule` (scheduling a job name it already uses
+      replaces that job's schedule, command and database) and
+      `cron.unschedule`, and read (and delete from `cron.job_run_details`)
+      its own rows of `cron.job` and `cron.job_run_details` (row-level
+      security);
+    - jobs always run as the role that scheduled them; only a superuser can
+      schedule for another role;
+    - `cron.alter_job` and `cron.schedule_in_database` stay refused: pg_cron
+      revokes them from `PUBLIC`, and they are C functions, on which pgop
+      never grants `EXECUTE`;
+    - `role: PUBLIC` would let every role that can connect to the database
+      schedule jobs: name the roles instead;
+    - **jobs outlive the grant**: removing the grant (or dropping the role)
+      does not unschedule its jobs, which keep running as that role, and a
+      role created later with the same name takes them over (pg_cron keys
+      jobs by role name). Unschedule a role's jobs before removing its grant
+      or its Role;
+    - pg_cron runs a job by connecting as its role to `cron.host`
+      (`localhost` by default; a job keeps the host it was scheduled with)
+      unless `cron.use_background_workers` is on. Prefer turning that on
+      (with enough `max_worker_processes`, through the Cluster's
+      `parameters`) over allowing password-less TCP logins for it.
 - Grantees follow the [grantee policy](#grantee-policy) (`PUBLIC`, roles of
   the Cluster's Roles, or `allowedExistingRoles`). Grants are only applied
   while the extension is installed and allowed by the policy.
