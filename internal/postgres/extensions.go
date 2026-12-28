@@ -75,15 +75,23 @@ type InstalledExtension struct {
 	// created again has another OID.
 	OID   int64
 	Owner string
+	// MemberSchemas are the schemas that belong to the extension (created by
+	// its scripts, pg_depend deptype 'e'), sorted: pg_cron's cron is one.
+	MemberSchemas []string
 }
 
 // InstalledExtension returns the extension installed in the connected
 // database under name, or nil when it is not installed.
 func (c *Client) InstalledExtension(ctx context.Context, name string) (*InstalledExtension, error) {
 	ext := &InstalledExtension{Name: name}
-	err := c.db.QueryRowContext(ctx, `SELECT e.extversion, n.nspname, e.oid::pg_catalog.int8, pg_catalog.pg_get_userbyid(e.extowner)
+	err := c.db.QueryRowContext(ctx, `SELECT e.extversion, n.nspname, e.oid::pg_catalog.int8, pg_catalog.pg_get_userbyid(e.extowner),
+  ARRAY(SELECT m.nspname::text FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_namespace m ON m.oid = d.objid
+    WHERE d.classid = 'pg_catalog.pg_namespace'::pg_catalog.regclass
+      AND d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+      AND d.refobjid = e.oid AND d.deptype = 'e' ORDER BY 1)
 FROM pg_catalog.pg_extension e
-JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = $1`, name).Scan(&ext.Version, &ext.Schema, &ext.OID, &ext.Owner)
+JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = $1`, name).Scan(&ext.Version, &ext.Schema, &ext.OID, &ext.Owner,
+		pq.Array(&ext.MemberSchemas))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

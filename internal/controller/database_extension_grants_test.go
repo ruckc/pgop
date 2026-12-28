@@ -31,17 +31,19 @@ import (
 
 // Names used by the extension grant tests.
 const (
-	extPartman   = "pg_partman"
-	extPartSch   = "partman"
-	fnMaint      = "partman.run_maintenance()"
-	fnDefiner    = "partman.check_name_length(text)"
-	fnC          = "partman.c_helper(integer)"
-	tblConfig    = "partman.part_config"
-	viewConfig   = "partman.config_view"
-	seqConfig    = "partman.part_config_id_seq"
-	pgVersion16  = 160000
-	pgVersion17  = 170000
-	callGrantRun = "grant EXECUTE on routine partman.run_maintenance() to app"
+	extPartman    = "pg_partman"
+	extPartSch    = "partman"
+	fnMaint       = "partman.run_maintenance()"
+	fnDefiner     = "partman.check_name_length(text)"
+	fnC           = "partman.c_helper(integer)"
+	tblConfig     = "partman.part_config"
+	viewConfig    = "partman.config_view"
+	seqConfig     = "partman.part_config_id_seq"
+	pgVersion16   = 160000
+	pgVersion17   = 170000
+	callGrantRun  = "grant EXECUTE on routine partman.run_maintenance() to app"
+	extTestCron   = "cron"
+	callGrantCron = "grant USAGE on schema cron to app wgo=false"
 )
 
 // fakeMember is an extension member in fakeExtGrantClient.
@@ -295,6 +297,71 @@ var _ = Describe("Extension grants", func() {
 		db := newDB(postgresv1alpha1.ExtensionGrantSpec{Role: postgres.PublicGrantee, Functions: []string{postgres.PrivilegeExecute}},
 			postgresv1alpha1.ExtensionGrantSpec{Role: grantTestLowerPublic, Functions: []string{postgres.PrivilegeExecute}})
 		Expect(reconcile(f, db, installed(extPartSch), pgVersion17)).To(MatchError(ContainSubstring("listed more than once")))
+	})
+
+	Describe("an extension installed in a system schema whose scripts created a schema (pg_cron)", func() {
+		inCatalog := func(members ...string) installedExtensions {
+			return installedExtensions{extPartman: {Name: extPartman, Version: extV52, Schema: extTestPgCatalog,
+				MemberSchemas: members}}
+		}
+
+		It("grants only USAGE on the schema the extension created", func() {
+			f := newFakeExtGrantClient()
+			db := newDB(postgresv1alpha1.ExtensionGrantSpec{Role: grantTestRole,
+				Schema: []string{postgres.PrivilegeUsage, postgres.PrivilegeCreate}})
+			err := reconcile(f, db, inCatalog(extTestCron), pgVersion17)
+			Expect(extReason(err)).To(Equal(ReasonExtensionGrantNotAllowed))
+			Expect(err.Error()).To(ContainSubstring("CREATE on cron, a schema the extension's scripts created"))
+			Expect(f.calls).To(Equal([]string{callGrantCron}))
+			Expect(db.Status.ManagedExtensionGrants).To(Equal([]postgresv1alpha1.ManagedExtensionGrant{{Extension: extPartman,
+				Role: grantTestRole, Kind: postgresv1alpha1.ExtensionObjectSchema, Schema: extTestCron,
+				Privileges: []string{postgres.PrivilegeUsage}}}))
+
+			By("granting it without an error once the spec asks for USAGE only")
+			f.calls = nil
+			db.Spec.Extensions[0].Grants[0].Schema = []string{postgres.PrivilegeUsage}
+			Expect(reconcile(f, db, inCatalog(extTestCron), pgVersion17)).To(Succeed())
+			Expect(f.calls).To(BeEmpty())
+		})
+
+		It("refuses when the extension created no schema, or several", func() {
+			for _, members := range [][]string{nil, {extTestCron, "cron2"}} {
+				f := newFakeExtGrantClient()
+				db := newDB(postgresv1alpha1.ExtensionGrantSpec{Role: grantTestRole, Schema: []string{postgres.PrivilegeUsage}})
+				err := reconcile(f, db, inCatalog(members...), pgVersion17)
+				Expect(extReason(err)).To(Equal(ReasonExtensionGrantNotAllowed), "%v", members)
+				Expect(f.calls).To(BeEmpty(), "%v", members)
+			}
+		})
+
+		It("moves a recorded schema grant to the schema it is now on", func() {
+			f := newFakeExtGrantClient()
+			db := newDB(postgresv1alpha1.ExtensionGrantSpec{Role: grantTestRole, Schema: []string{postgres.PrivilegeUsage}})
+			Expect(reconcile(f, db, installed(extPartSch), pgVersion17)).To(Succeed())
+			Expect(f.calls).To(Equal([]string{"grant USAGE on schema partman to app wgo=false"}))
+
+			f.calls = nil
+			Expect(reconcile(f, db, inCatalog(extTestCron), pgVersion17)).To(Succeed())
+			Expect(f.calls).To(Equal([]string{
+				"revoke USAGE on schema partman from app optionOnly=false cascade=false",
+				callGrantCron,
+			}))
+			Expect(db.Status.ManagedExtensionGrants).To(HaveLen(1))
+			Expect(db.Status.ManagedExtensionGrants[0].Schema).To(Equal(extTestCron))
+		})
+
+		It("moves a recorded schema grant without a revoke when the old schema is gone", func() {
+			f := newFakeExtGrantClient()
+			db := newDB(postgresv1alpha1.ExtensionGrantSpec{Role: grantTestRole, Schema: []string{postgres.PrivilegeUsage}})
+			Expect(reconcile(f, db, installed(extPartSch), pgVersion17)).To(Succeed())
+
+			f.calls = nil
+			f.schemas = map[string]bool{extTestCron: true} // partman was dropped
+			Expect(reconcile(f, db, inCatalog(extTestCron), pgVersion17)).To(Succeed())
+			Expect(f.calls).To(Equal([]string{callGrantCron}))
+			Expect(db.Status.ManagedExtensionGrants).To(HaveLen(1))
+			Expect(db.Status.ManagedExtensionGrants[0].Schema).To(Equal(extTestCron))
+		})
 	})
 
 	It("only grants read-only privileges on an extension the server does not trust, and revokes the others", func() {

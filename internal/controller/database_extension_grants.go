@@ -207,11 +207,20 @@ func desiredExtensionGrants(database *postgresv1alpha1.Database, states extensio
 				}
 				schema := ""
 				if ek.engine == extKindSchema {
-					schema = inst.Schema
-					if schema == publicSchemaName || systemSchemaName(schema) || specSchemas[schema] {
-						notAllowed = append(notAllowed, fmt.Sprintf("%s[%s].schema: the extension is installed in %s, "+
-							"not in a schema of its own (grant on it in spec.schemas[].grants)", field, g.Role, schema))
+					var member bool
+					var problem string
+					schema, member, problem = extensionGrantSchema(inst, specSchemas)
+					if problem != "" {
+						notAllowed = append(notAllowed, fmt.Sprintf("%s[%s].schema: %s", field, g.Role, problem))
 						continue
+					}
+					if denied := subtract(privs, ek.readOnly); member && len(denied) > 0 {
+						notAllowed = append(notAllowed, fmt.Sprintf("%s[%s].schema: %s on %s, a schema the extension's "+
+							"scripts created (it runs them as a superuser in it): only %s", field, g.Role,
+							strings.Join(denied, ", "), schema, strings.Join(ek.readOnly, ", ")))
+						if privs = intersect(privs, ek.readOnly); len(privs) == 0 {
+							continue
+						}
 					}
 				}
 				if states.untrusted[ext.Name] {
@@ -237,6 +246,33 @@ func desiredExtensionGrants(database *postgresv1alpha1.Database, states extensio
 		grants[field] = list
 	}
 	return fields, grants, notAllowed, unsupported, nil
+}
+
+// extensionGrantSchema returns the schema the schema grants of the installed
+// extension inst are on: the extension's own schema, or, when it is installed
+// in public, a system schema or a schema spec.schemas lists (pg_cron is
+// installed in pg_catalog), the one schema that belongs to the extension
+// (created by its scripts: pg_cron's cron). member reports the latter: only
+// USAGE is granted on such a schema, as its objects are created and replaced
+// by the extension's scripts, which pgop runs as a superuser. problem
+// explains why there is no such schema ("" when there is one).
+func extensionGrantSchema(inst *postgres.InstalledExtension, specSchemas map[string]bool) (schema string, member bool,
+	problem string) {
+	ownable := func(s string) bool { return s != publicSchemaName && !systemSchemaName(s) && !specSchemas[s] }
+	if ownable(inst.Schema) {
+		return inst.Schema, false, ""
+	}
+	members := slices.DeleteFunc(slices.Clone(inst.MemberSchemas), func(s string) bool { return !ownable(s) })
+	switch len(members) {
+	case 1:
+		return members[0], true, ""
+	case 0:
+		return "", false, fmt.Sprintf("the extension is installed in %s, not in a schema of its own, and has no schema of "+
+			"its own either (grant on %s in spec.schemas[].grants)", inst.Schema, inst.Schema)
+	default:
+		return "", false, fmt.Sprintf("the extension is installed in %s, not in a schema of its own, and its scripts "+
+			"created several schemas (%s): pgop grants on one schema per extension", inst.Schema, strings.Join(members, ", "))
+	}
 }
 
 // extensionGrantClient is the subset of *postgres.Client used to reconcile
@@ -407,6 +443,8 @@ func reconcileExtensionGrants(ctx context.Context, pg extensionGrantClient, data
 			cover[k] = union(cover[k], d.Privileges)
 		}
 	}
+	ops := extensionGrantOps(pg, cover)
+	desired, managed, retargetErr := retargetSchemaGrants(ctx, desired, managed, ops)
 	persist := func(ctx context.Context, ledger []privilegeGrant) error {
 		database.Status.ManagedExtensionGrants = withKept(ledger)
 		if save == nil {
@@ -414,10 +452,10 @@ func reconcileExtensionGrants(ctx context.Context, pg extensionGrantClient, data
 		}
 		return save(ctx)
 	}
-	after, err := applyPrivilegeGrants(ctx, desired, managed, extensionGrantOps(pg, cover),
+	after, err := applyPrivilegeGrants(ctx, desired, managed, ops,
 		max(extensionGrantLedgerLimit-ledgerLimit(len(kept)), 1), persist)
 	database.Status.ManagedExtensionGrants = withKept(after)
-	errs := []error{err, held.err(), revokeFromIneligibleObjects(ctx, pg, database, desired, after)}
+	errs := []error{retargetErr, err, held.err(), revokeFromIneligibleObjects(ctx, pg, database, desired, after)}
 	if len(notAllowed) > 0 {
 		errs = append(errs, &conditionError{reason: ReasonExtensionGrantNotAllowed, err: fmt.Errorf(
 			"extension grants not applied (and revoked if pgop granted them): %s", strings.Join(notAllowed, "; "))})
@@ -427,6 +465,48 @@ func reconcileExtensionGrants(ctx context.Context, pg extensionGrantClient, data
 			"the MAINTAIN privilege needs PostgreSQL 17 or later: %s", strings.Join(unsupported, "; "))})
 	}
 	return errors.Join(errs...)
+}
+
+// retargetSchemaGrants handles schema grants whose schema changed: the
+// ledger records one schema grant per extension and grantee, so when the
+// desired one is on another schema than the recorded one (the extension was
+// moved, or the schema the grant is on changed, see extensionGrantSchema),
+// what pgop granted on the recorded schema is revoked first (unless that
+// schema or the grantee is gone) and the entry dropped from managed. When
+// that fails, the entry is kept and the desired grant waits for the next
+// reconcile.
+func retargetSchemaGrants(ctx context.Context, desired, managed []privilegeGrant, ops privilegeOps) (
+	[]privilegeGrant, []privilegeGrant, error) {
+	want := map[string]string{}
+	for _, d := range desired {
+		if d.Target.Kind == extKindSchema {
+			want[d.key()] = d.Target.Schema
+		}
+	}
+	var errs []error
+	blocked := map[string]bool{}
+	managed = slices.DeleteFunc(slices.Clone(managed), func(m privilegeGrant) bool {
+		schema, ok := want[m.key()]
+		if !ok || m.Target.Kind != extKindSchema || m.Target.Schema == schema {
+			return false
+		}
+		gone, err := ops.gone(ctx, m.Target)
+		if err != nil {
+			errs = append(errs, err)
+			blocked[m.key()] = true
+			return false
+		}
+		if !gone && len(m.Privileges) > 0 {
+			if err := ops.revoke(ctx, m.Target, m.Privileges, postgres.RevokeMode{}); err != nil {
+				errs = append(errs, err)
+				blocked[m.key()] = true
+				return false
+			}
+		}
+		return true
+	})
+	desired = slices.DeleteFunc(slices.Clone(desired), func(d privilegeGrant) bool { return blocked[d.key()] })
+	return desired, managed, errors.Join(errs...)
 }
 
 // revokeFromIneligibleObjects revokes the privileges pgop's ledger records

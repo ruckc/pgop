@@ -418,7 +418,9 @@ spec:
       grants:
         - role: string     # Grantee (same rules as grants[].role below)
           schema: [string]     # USAGE, CREATE, ALL: on the extension's own schema
-                               # (not public, pg_*, or a schema in schemas)
+                               # (not public, pg_*, or a schema in schemas); for an
+                               # extension installed in one of those whose scripts
+                               # created one schema (pg_cron: cron), USAGE only on that
           tables: [string]     # SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES,
                                # MAINTAIN (PostgreSQL 17+), ALL (all but MAINTAIN);
                                # plain and partitioned tables only. No TRIGGER.

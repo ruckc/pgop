@@ -177,9 +177,12 @@ spec:
                               ALL. Only applied when the extension has a schema of its own: not
                               public, not a system schema and not a schema listed in spec.schemas
                               (grant on those in spec.schemas[].grants; reason
-                              ExtensionGrantNotAllowed). Granting CREATE lets the grantee write to
-                              the schema the extension's scripts run in, so later updates of the
-                              extension are refused (ExtensionSchemaNotAllowed).
+                              ExtensionGrantNotAllowed). An extension installed in such a schema
+                              whose scripts created one schema (pg_cron, installed in pg_catalog,
+                              creates cron) gets USAGE on that schema instead, and only USAGE.
+                              Granting CREATE lets the grantee write to the schema the extension's
+                              scripts run in, so later updates of the extension are refused
+                              (ExtensionSchemaNotAllowed).
                             items:
                               enum:
                               - USAGE
@@ -1167,7 +1170,9 @@ spec:
                       description: 'role is the grantee: a PostgreSQL role, or PUBLIC.'
                       type: string
                     schema:
-                      description: schema is the extension's schema, for kind schema.
+                      description: |-
+                        schema is the schema the grant is on, for kind schema: the
+                        extension's schema, or the schema its scripts created.
                       type: string
                   required:
                   - extension

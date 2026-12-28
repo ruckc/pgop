@@ -1142,7 +1142,7 @@ pgop do it:
 
 | Field | Privileges | Applied to |
 |-------|------------|------------|
-| `schema` | `USAGE`, `CREATE`, `ALL` | the extension's own schema |
+| `schema` | `USAGE`, `CREATE`, `ALL` | the extension's own schema, or the schema its scripts created (`USAGE` only, see below) |
 | `tables` | `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `MAINTAIN` (PostgreSQL 17+), `ALL` (all but `MAINTAIN`) | the extension's plain and partitioned tables |
 | `sequences` | `USAGE`, `SELECT`, `UPDATE`, `ALL` | the extension's sequences |
 | `functions` | `EXECUTE` (or `ALL`) | the extension's SQL and PL/pgSQL functions and procedures that are not `SECURITY DEFINER` |
@@ -1188,7 +1188,23 @@ pgop do it:
 - `schema` grants are only applied on a schema of the extension's own: not
   `public`, not a system schema, and not a schema listed in `spec.schemas`
   (grant on those in [`schemas[].grants`](#schema-grants); reason
-  `ExtensionGrantNotAllowed`).
+  `ExtensionGrantNotAllowed`). An extension installed in such a schema whose
+  scripts created exactly one schema (a member of the extension, `pg_depend`
+  type `e`) gets its `schema` grants on that schema instead, **`USAGE`
+  only**; `CREATE` there is refused (`ExtensionGrantNotAllowed`), as the
+  extension's scripts create and replace objects in it as a superuser. With
+  no such schema, or several, the grant is refused.
+- **pg_cron** is installed in `pg_catalog` and creates `cron`, so
+  `schema: [USAGE]` grants `USAGE` on `cron`, which is what pg_cron's own
+  documentation grants a role that schedules jobs: it may call
+  `cron.schedule` (scheduling a job name again replaces that job's schedule
+  and command), `cron.unschedule` and read its own rows of `cron.job` and
+  `cron.job_run_details` (row-level security). Jobs always run as the role
+  that scheduled them. `cron.alter_job` and `cron.schedule_in_database` stay
+  refused: pg_cron revokes them from `PUBLIC`, and they are C functions, on
+  which pgop never grants `EXECUTE`. pg_cron runs a job by connecting as its
+  role (to `cron.host`, `localhost` by default) unless
+  `cron.use_background_workers` is on, so that connection must be allowed.
 - Grantees follow the [grantee policy](#grantee-policy) (`PUBLIC`, roles of
   the Cluster's Roles, or `allowedExistingRoles`). Grants are only applied
   while the extension is installed and allowed by the policy.
