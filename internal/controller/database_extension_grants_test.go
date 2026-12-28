@@ -350,6 +350,54 @@ var _ = Describe("Extension grants", func() {
 			Expect(db.Status.ManagedExtensionGrants[0].Schema).To(Equal(extTestCron))
 		})
 
+		It("keeps the recorded grant and withholds the new one when the revoke on the old schema fails", func() {
+			f := newFakeExtGrantClient()
+			db := newDB(postgresv1alpha1.ExtensionGrantSpec{Role: grantTestRole, Schema: []string{postgres.PrivilegeUsage}})
+			Expect(reconcile(f, db, installed(extPartSch), pgVersion17)).To(Succeed())
+
+			f.calls = nil
+			f.failOn = "revoke USAGE on schema partman"
+			Expect(reconcile(f, db, inCatalog(extTestCron), pgVersion17)).NotTo(Succeed())
+			Expect(f.calls).NotTo(ContainElement(callGrantCron))
+			Expect(db.Status.ManagedExtensionGrants).To(HaveLen(1))
+			Expect(db.Status.ManagedExtensionGrants[0].Schema).To(Equal(extPartSch))
+
+			By("converging once the revoke works")
+			f.failOn, f.calls = "", nil
+			Expect(reconcile(f, db, inCatalog(extTestCron), pgVersion17)).To(Succeed())
+			Expect(f.calls).To(ContainElement(callGrantCron))
+			Expect(db.Status.ManagedExtensionGrants[0].Schema).To(Equal(extTestCron))
+		})
+
+		It("revokes CREATE and USAGE on the old schema and grants only USAGE on the member schema", func() {
+			f := newFakeExtGrantClient()
+			db := newDB(postgresv1alpha1.ExtensionGrantSpec{Role: grantTestRole,
+				Schema: []string{postgres.PrivilegeUsage, postgres.PrivilegeCreate}})
+			Expect(reconcile(f, db, installed(extPartSch), pgVersion17)).To(Succeed())
+
+			f.calls = nil
+			err := reconcile(f, db, inCatalog(extTestCron), pgVersion17)
+			Expect(extReason(err)).To(Equal(ReasonExtensionGrantNotAllowed))
+			Expect(f.calls).To(Equal([]string{
+				"revoke CREATE,USAGE on schema partman from app optionOnly=false cascade=false",
+				callGrantCron,
+			}))
+		})
+
+		It("ignores member schemas that are public, system schemas or listed in spec.schemas", func() {
+			f := newFakeExtGrantClient()
+			db := newDB(postgresv1alpha1.ExtensionGrantSpec{Role: grantTestRole, Schema: []string{postgres.PrivilegeUsage}})
+			Expect(reconcile(f, db, inCatalog(publicSchemaName, extTestCron, extTestInfoSchema), pgVersion17)).To(Succeed())
+			Expect(f.calls).To(Equal([]string{callGrantCron}))
+
+			By("refusing, and revoking, once spec.schemas lists the member schema")
+			f.calls = nil
+			db.Spec.Schemas = []postgresv1alpha1.SchemaSpec{{Name: extTestCron}}
+			err := reconcile(f, db, inCatalog(extTestCron), pgVersion17)
+			Expect(extReason(err)).To(Equal(ReasonExtensionGrantNotAllowed))
+			Expect(f.calls).To(Equal([]string{"revoke USAGE on schema cron from app optionOnly=false cascade=false"}))
+		})
+
 		It("moves a recorded schema grant without a revoke when the old schema is gone", func() {
 			f := newFakeExtGrantClient()
 			db := newDB(postgresv1alpha1.ExtensionGrantSpec{Role: grantTestRole, Schema: []string{postgres.PrivilegeUsage}})

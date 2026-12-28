@@ -106,6 +106,9 @@ func TestMemberSchemaGrantsIntegration(t *testing.T) {
 	if got := it.database.Status.ManagedExtensionGrants; len(got) != 1 || got[0].Schema != "pgop_mem_s" {
 		t.Fatalf("ledger %+v", got)
 	}
+	if it.query(`SELECT has_table_privilege('`+app+`', 'pgop_mem_s.job', 'SELECT')::text`) != strconv.FormatBool(true) {
+		t.Error("USAGE did not expose what the script granted PUBLIC")
+	}
 
 	t.Log("CREATE on it is refused")
 	it.database.Spec.Extensions[0].Grants[0].Schema = []string{postgres.PrivilegeUsage, postgres.PrivilegeCreate}

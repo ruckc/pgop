@@ -1,4 +1,4 @@
-# pgop test fixture (TestNonSuperuserExtensionsIntegration): an untrusted
+# pgop test fixture (TestMemberSchemaGrantsIntegration): an untrusted
 # extension installed in pg_catalog whose script creates a schema of its
 # own, as pg_cron's creates cron.
 comment = 'pgop test fixture: member schema'

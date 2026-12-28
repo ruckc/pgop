@@ -136,8 +136,9 @@ Keep them if you use them, or delete them as well.
 - A recorded extension schema grant whose schema changed (an extension moved
   with `ALTER EXTENSION ... SET SCHEMA`) is now revoked on the old schema;
   before, it stayed granted there.
-- No CRD fields change (descriptions only). Before downgrading, remove such
-  grants: an earlier pgop leaves what it recorded on `cron` granted.
+- No CRD fields change (descriptions only). An earlier pgop refuses such
+  grants again: after a downgrade it revokes what it recorded on `cron` and
+  reports `ExtensionGrantNotAllowed` until the grant leaves the spec.
 
 ## v1.10.0: image pull policy and pull secrets
 
