@@ -125,7 +125,26 @@ Keep them if you use them, or delete them as well.
   (membership `inherit`/`set` options: 16+; `parameterGrants`: 15+;
   `MAINTAIN`: 17+), and they are not covered by the test suite.
 
-## Unreleased: a logical Restore only into a Database of its Cluster
+## Unreleased: image pull policy and pull secrets
+
+- New optional Cluster fields `imagePullPolicy` (`Always`, `IfNotPresent`,
+  `Never`) and `imagePullSecrets`, for registries that need them on the pod
+  templates themselves, such as enzarb.io. See
+  [Private registries](user-guide/clusters.md#private-registries).
+- **Existing Clusters do not restart**: without the fields pgop writes the
+  same pod templates as before (a test compares them with v1.8.0's), and it
+  never changes a pull policy or pull secrets it did not set itself (it
+  records what it set in the StatefulSet annotations
+  `pgop.ruck.io/image-pull-policy` and `pgop.ruck.io/image-pull-secrets`).
+  Setting either field on a Cluster restarts its pods once if that changes
+  them, and so does removing it again.
+- **Before downgrading to an earlier pgop, remove both fields** from your
+  Clusters and let them reconcile. An earlier pgop does not know them: it
+  rewrites the backup CronJobs without the pull secrets (which a registry
+  policy such as enzarb.io's then refuses) and leaves the StatefulSet as it
+  is.
+
+## v1.9.2: a logical Restore only into a Database of its Cluster
 
 - A logical Restore whose `databaseRef` is a Database of another Cluster than
   its `clusterRef` now fails without starting a Job. Before, it ran
@@ -158,7 +177,7 @@ Keep them if you use them, or delete them as well.
   remedy.
 - No pod template changes: nothing restarts on install.
 
-## Unreleased: a Database's owner must be a Role of its Cluster
+## v1.9.1: a Database's owner must be a Role of its Cluster
 
 - A Database whose `spec.owner` names a Role of **another** Cluster is now
   refused (`Ready` false, reason `OwnerOnOtherCluster`). Before, pgop accepted
@@ -181,7 +200,7 @@ Keep them if you use them, or delete them as well.
   it reports `CredentialsSecretConflict` instead.
 - No pod template changes: nothing restarts on install.
 
-## Unreleased: image tags checked against the major version
+## v1.9.0: image tags checked against the major version
 
 - **Existing Clusters do not restart**: the pod templates are unchanged (a
   test compares them with v1.8.0's), and only the status gains a condition.

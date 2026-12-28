@@ -27,6 +27,18 @@ spec:
   # 18 are tested; see User Guide -> Clusters -> Supported Images.
   image: string
 
+  # Pull policy of every container of the PostgreSQL pods, and of the
+  # backup and restore Job containers that run image or the Backup's
+  # pgBackRest image: Always, IfNotPresent or Never. Unset: the Kubernetes
+  # default, never changed by pgop. Changing it restarts the pods once.
+  imagePullPolicy: string
+
+  # Pull Secrets (kubernetes.io/dockerconfigjson, same namespace) set on
+  # every pod template pgop writes for the Cluster: the StatefulSet and
+  # the backup and restore CronJobs and Jobs (max 16, unique names).
+  imagePullSecrets:
+    - name: string
+
   # PostgreSQL major version of the image (>= 1). Auto-detected from the tag
   # (postgres:18, postgis/postgis:16-3.4); set it when the tag has no
   # parseable major version (latest, a digest, a mirror), otherwise the

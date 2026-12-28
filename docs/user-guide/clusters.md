@@ -45,6 +45,8 @@ spec:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `image` | string | `postgres:18` | PostgreSQL container image |
+| `imagePullPolicy` | string | Kubernetes default | `Always`, `IfNotPresent` or `Never`, for the containers of the PostgreSQL pods and the backup and restore Jobs. See [Private registries](#private-registries) |
+| `imagePullSecrets` | list | - | Pull Secrets (`- name: <secret>`) set on every pod template pgop writes for the Cluster. See [Private registries](#private-registries) |
 | `replicas` | int | `1` | Number of instances, 1-10: one primary plus asynchronous streaming standbys. See [Replication](replication.md) |
 | `port` | int | `5432` | PostgreSQL listen port |
 | `storage.size` | string | `1Gi` | PVC size (e.g., "10Gi"). Can be raised later, never lowered. See [Growing the storage](#growing-the-storage) |
@@ -819,6 +821,54 @@ Cluster, the official `postgres:<major>` image (16, 17, 18) is replaced by
 pgop's Postgres+pgBackRest image `ghcr.io/ruckc/pgop-postgres:<major>-<pgbackrest>`;
 a custom image must contain pgBackRest itself (see
 [Backups → Images](backups.md#images)).
+
+### Private registries
+
+`imagePullPolicy` sets the pull policy of:
+
+- every container and init container of the PostgreSQL pods (`postgresql`,
+  `data-layout-check`, `volume-permissions`, the replication bootstrap, the
+  pgBackRest sidecar). They run `spec.image`, or pgop's Postgres+pgBackRest
+  image while a physical Backup names a Cluster on an official image;
+- the containers of backup and restore Jobs that run `spec.image` (`pg_dump`,
+  `pg_restore`) or the Backup's pgBackRest image. The S3 tools of logical
+  backups and restores (`amazon/aws-cli`) keep the Kubernetes default.
+
+It accepts the three Kubernetes values, `Always`, `IfNotPresent` and `Never`.
+Unset, pgop leaves the policy to Kubernetes (`Always` for the tag `latest` or
+no tag, `IfNotPresent` otherwise) and never changes a policy it did not set.
+Removing the field resets the containers to that default.
+
+`imagePullSecrets` names Secrets of type `kubernetes.io/dockerconfigjson` in
+the Cluster's namespace, each once. The list is replaced as a whole, also
+by server-side apply. pgop sets them on every pod template it writes for
+the Cluster: the StatefulSet, and the backup and restore CronJobs and Jobs.
+A pod without pull secrets also gets its ServiceAccount's when it is
+created, but an admission policy that checks the StatefulSet or Job
+template does not see those. Unset, pgop leaves the pull secrets of the
+StatefulSet alone; removing the field clears the ones pgop set.
+
+Example: an image from enzarb.io in an enzarb environment, whose policy wants
+`imagePullPolicy: Always` on every enzarb.io container and exactly the pull
+Secret `enzarb-registry` on the template:
+
+```yaml
+apiVersion: pgop.ruck.io/v1alpha1
+kind: Cluster
+metadata:
+  name: app-pg
+spec:
+  image: enzarb.io/<environment>/app-postgres:18.1-trixie
+  postgresMajorVersion: 18    # the tag has no pgNN part pgop can read
+  imagePullPolicy: Always     # Always, IfNotPresent or Never
+  imagePullSecrets:
+    - name: enzarb-registry
+```
+
+Setting, changing or removing either field on an existing Cluster changes
+its pod template if that changes its containers or pull secrets: the pods
+restart once. Left unset, they change nothing. Remove them before
+downgrading pgop (see [Upgrading](../upgrading.md)).
 
 ## Moving to a new major version
 

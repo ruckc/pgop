@@ -750,6 +750,7 @@ rm -f "$PGBACKREST_PG1_PATH/` + walDropMarkerFile + `"
 		}},
 		{Name: volPgbackrestTmp, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 	}, caVolumes...)
+	applyImagePull(t.cluster, &job.Spec.Template.Spec, effectiveImage(t.cluster), pgbackrestImage(t.backup))
 	return job
 }
 

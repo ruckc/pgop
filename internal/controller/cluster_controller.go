@@ -1058,13 +1058,15 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 		if err := r.checkPodImage(ctx, cluster, backup, backupState, sts, containers, initContainers); err != nil {
 			return err
 		}
+		applyImagePullToContainers(cluster, initContainers, containers)
 		r.setPodSecurityCondition(cluster, initContainers, migrating)
 		replicas := statefulSetReplicas(cluster, sts)
 		if pausedForRestore(cluster) {
 			replicas = 0
 		}
 		if err := r.convergeStatefulSet(ctx, sts, metaChanged, replicas, labels, containers, initContainers,
-			volumes, postgresPodSecurityContext(cluster), desiredPVCRetentionPolicy(cluster), tokenWaiting); err != nil {
+			volumes, postgresPodSecurityContext(cluster), imagePullSecrets(cluster), cluster.Spec.ImagePullPolicy,
+			desiredPVCRetentionPolicy(cluster), tokenWaiting); err != nil {
 			return err
 		}
 		// Once every pod has run the ownership change, record the new owner:
@@ -1099,11 +1101,14 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 	if migrateVolume {
 		dataOwnerAnnotation = dataOwnerUnknown
 	}
+	stsAnnotations := map[string]string{AnnotationDataOwner: dataOwnerAnnotation}
+	recordImagePull(cluster, stsAnnotations)
 	if layout.NeedsVolumeFix() || migrateVolume {
 		initContainers = withVolumePermissions(initContainers, migrateVolume)
 	}
 	r.setPodSecurityCondition(cluster, initContainers, migrateVolume)
 	containers := append([]corev1.Container{container}, sidecars...)
+	applyImagePullToContainers(cluster, initContainers, containers)
 
 	size, err := storageSize(cluster)
 	if err != nil {
@@ -1115,7 +1120,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 			Name:        stsName,
 			Namespace:   cluster.Namespace,
 			Labels:      labels,
-			Annotations: map[string]string{AnnotationDataOwner: dataOwnerAnnotation},
+			Annotations: stsAnnotations,
 		},
 		Spec: appsv1.StatefulSetSpec{
 			ServiceName:                          cluster.Name,
@@ -1135,6 +1140,7 @@ func (r *ClusterReconciler) reconcileStatefulSet(ctx context.Context, cluster *p
 					// Nothing in the pod talks to the Kubernetes API.
 					AutomountServiceAccountToken: new(false),
 					SecurityContext:              postgresPodSecurityContext(cluster),
+					ImagePullSecrets:             imagePullSecrets(cluster),
 					InitContainers:               initContainers,
 					Containers:                   containers,
 					Volumes:                      volumes,
@@ -1525,6 +1531,7 @@ func postgresProbe(periodSeconds, failureThreshold int32) *corev1.Probe {
 // pod rollouts.
 func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1.StatefulSet, metaChanged bool, replicas int32, labels map[string]string,
 	containers []corev1.Container, initContainers []corev1.Container, volumes []corev1.Volume, podSecurity *corev1.PodSecurityContext,
+	pullSecrets []corev1.LocalObjectReference, pullPolicy corev1.PullPolicy,
 	retention *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy, tokenWaiting *bool) error {
 	templateBefore := sts.Spec.Template.DeepCopy()
 	// Init containers are operator-owned (only the replication bootstrap).
@@ -1563,10 +1570,18 @@ func (r *ClusterReconciler) convergeStatefulSet(ctx context.Context, sts *appsv1
 		changed = true
 	}
 
+	if template, annotations := convergeImagePullSecrets(sts, pullSecrets); template || annotations {
+		changed = changed || template
+		metaChanged = metaChanged || annotations
+	}
+
 	// The postgresql container (first) and the pgbackrest sidecar while
 	// physical backups are enabled.
 	if convergeContainerList(&sts.Spec.Template.Spec.Containers, containers) {
 		changed = true
+	}
+	if convergeImagePullPolicy(sts, pullPolicy) {
+		metaChanged = true
 	}
 
 	// Undoes the upgrade-only changes made above while they wait for their
@@ -1597,7 +1612,7 @@ func convergeContainerList(cur *[]corev1.Container, desired []corev1.Container) 
 		return out
 	}
 	if !slices.Equal(names(*cur), names(desired)) {
-		*cur = desired
+		*cur = slices.Clone(desired)
 		return true
 	}
 	changed := false
@@ -1612,8 +1627,9 @@ func convergeContainerList(cur *[]corev1.Container, desired []corev1.Container) 
 // convergeContainer overwrites the fields of existing that pgop derives from
 // the Cluster spec (image, args, ports, env, volume mounts, resources, security
 // context, probes, and the password-sync lifecycle hook) with the desired
-// values. Fields the API server defaults on its own (ImagePullPolicy,
-// TerminationMessagePath, etc.) are left untouched so reconciling an
+// values, and spec.imagePullPolicy when set. Fields the API server defaults
+// on its own (ImagePullPolicy, TerminationMessagePath, etc.) are left
+// untouched otherwise so reconciling an
 // unchanged cluster does not perpetually diff against server-side defaults.
 // Returns whether anything was actually changed.
 func convergeContainer(existing *corev1.Container, desired corev1.Container) bool {
@@ -1621,6 +1637,12 @@ func convergeContainer(existing *corev1.Container, desired corev1.Container) boo
 
 	if existing.Image != desired.Image {
 		existing.Image = desired.Image
+		changed = true
+	}
+	// Only spec.imagePullPolicy is applied: unset, the policy the container
+	// has stays (see convergeImagePullPolicy).
+	if desired.ImagePullPolicy != "" && existing.ImagePullPolicy != desired.ImagePullPolicy {
+		existing.ImagePullPolicy = desired.ImagePullPolicy
 		changed = true
 	}
 	if !apiequality.Semantic.DeepEqual(existing.Command, desired.Command) {
